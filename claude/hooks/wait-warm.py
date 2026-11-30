@@ -22,9 +22,10 @@ test holds the two hooks to the same text.
 
 Work that sleeps between its own steps is not a wait: a loop that names a pass word passes. The default words are
 adb, gradlew, gradle, ffmpeg, scrcpy and lock.d (a lock folder such as build.lock.d that a loop takes in turns), in
-any case, each matched as the house hook this one was ported from matches it (DEFAULT_PASS_RE): adb and gradle as
-whole words, gradlew, ffmpeg and scrcpy anywhere, even inside a longer word (`gradlewrapper`, `ffmpeg_cmd`,
-`xscrcpy`), and lock.d at the end of any word (`foolock.d`, `x.lock.d/owner`) but not before a letter (`lock.dir`).
+any case, each matched as the hook this one generalizes matched it, so a loop that passed there passes here
+(DEFAULT_PASS_RE): adb and gradle as whole words, gradlew, ffmpeg and scrcpy anywhere, even inside a longer word
+(`gradlewrapper`, `ffmpeg_cmd`, `xscrcpy`), and lock.d at the end of any word (`foolock.d`, `x.lock.d/owner`) but
+not before a letter (`lock.dir`).
 A project adds its own words in wait-warm.json in the kit home: {"pass": ["device_lock", "make"]}. Those are matched
 as whole words only (no letter, digit or underscore on either side), so `make` passes `make -C x` and not
 `automake`. The file adds to the defaults and never replaces them. A file that does not read (not JSON, not an
@@ -58,8 +59,8 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 MAX_MS = 170000
 DEFAULT_PASS = ("adb", "gradlew", "gradle", "ffmpeg", "scrcpy", "lock.d")
-# The house's own match, word for word, less its bench_lock (one machine's phone lock tool): adb and gradle whole,
-# gradlew, ffmpeg and scrcpy anywhere, lock.d open on the left. DEFAULT_PASS names the words for the docs and tests.
+# The match of the hook this one generalizes, word for word, less one machine's own lock tool: adb and gradle
+# whole, gradlew, ffmpeg and scrcpy anywhere, lock.d open on the left. DEFAULT_PASS names the words for the docs.
 DEFAULT_PASS_RE = r"\badb\b|gradlew|\bgradle\b|ffmpeg|scrcpy|lock\.d\b"
 CONFIG_NAME, OFF_NAME = "wait-warm.json", "wait-warm.off"
 BASH_LOOP_RE = re.compile(
@@ -127,7 +128,7 @@ def pass_words(home):
 
 
 def pass_re(extra=()):
-    """The defaults as the house matches them, then each added word as a whole word."""
+    """The defaults as DEFAULT_PASS_RE matches them, then each added word as a whole word."""
     pattern = DEFAULT_PASS_RE
     if extra:
         pattern += r"|(?<![A-Za-z0-9_])(?:%s)(?![A-Za-z0-9_])" % "|".join(re.escape(word) for word in extra)

@@ -267,7 +267,7 @@ class PassWords(Base):
         self.assertEqual(self.log_lines(), [])
 
     def test_a_whole_word_default_inside_a_longer_word_does_not_pass(self):
-        # adb and gradle are whole words in the house match, and lock.d may not run on into a letter
+        # adb and gradle are whole words in DEFAULT_PASS_RE, and lock.d may not run on into a letter
         for command in ("until curl -s http://loadbalancer/health; do sleep 5; done",
                         "while ! test -f gradle2.done; do sleep 5; done",
                         "until [ -f unlock.done ]; do sleep 5; done",
@@ -275,8 +275,8 @@ class PassWords(Base):
             with self.subTest(command=command):
                 self.assertWaitDenied(self.run_hook(self.call(command=command)))
 
-    def test_the_house_substring_defaults_pass_inside_a_longer_word(self):
-        # the house matches gradlew, ffmpeg and scrcpy anywhere and lock.d at the end of any word
+    def test_the_substring_defaults_pass_inside_a_longer_word(self):
+        # DEFAULT_PASS_RE matches gradlew, ffmpeg and scrcpy anywhere and lock.d at the end of any word
         for command in ("while ! test -f gradlewrapper.done; do sleep 5; done",
                         "until [ -f xgradlew.ok ]; do sleep 5; done",
                         "while ! test -f ffmpeg_cmd.done; do sleep 5; done",
