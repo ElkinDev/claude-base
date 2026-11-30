@@ -39,8 +39,9 @@ claude/                     -> installs into ~/.claude
                             default, acts only when CLAUDE_ROLE is orchestrator, off by
                             unsetting that role or setting IDLE_FLOOR_FLOOR to 0),
                             session audit, compaction checkpoint + summary persistence + recovery,
-                            the wake-turn, long-run and two-round notices, and the subagent
-                            background guard (docs/CONTEXT-ECONOMICS.md, section 7)
+                            the wake-turn, long-run and two-round notices, the subagent
+                            background and wait guards, and the Monitor notice
+                            (docs/CONTEXT-ECONOMICS.md, section 7)
   agents/                   seven agent definitions with their skills preloaded: analyst, bench,
                             designer, implementer, implementer-light and reviewer on the opus alias,
                             bulk-reader on haiku (INSTALL.md says why aliases and not versioned

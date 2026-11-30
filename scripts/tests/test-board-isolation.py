@@ -133,6 +133,9 @@ EXPECTED_LEAKS = (
      "IDLE_FLOOR_LOG: every Stop of the orchestrator is a line of idle-floor.log beside the hook (idle-floor.py, LOG)"),
     ("PreToolUse[AskUserQuestion] ask-inline.py", EVERY, LACKS, ("home/.claude/hooks/ask-inline.log",),
      "ASK_INLINE_LOG: every denied question is logged beside the hook (ask-inline.py:23)"),
+    ("PostToolUse[Monitor] monitor-guard.py", EVERY, LACKS, ("home/.claude/hooks/monitor-guard.log",),
+     "MONITOR_GUARD_LOG: every Monitor a main session arms is a line of monitor-guard.log beside the hook "
+     "(monitor-guard.py, LOG)"),
     ("PostToolUse[*] alarm-big-result.py", EVERY, LACKS, ("home/.claude/ledger/tool-sizes.csv",),
      "CLAUDE_LEDGER_DIR: every tool result is a row of ~/.claude/ledger/tool-sizes.csv (alarm-big-result.py:34-35)"),
     # C: the block covers it wherever it is in the environment, and here it is not
