@@ -11,6 +11,7 @@ the two hooks are held to one owner per rule: a payload is denied by exactly one
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -259,12 +260,32 @@ class PassWords(Base):
                         "for m in a b; do gradle :$m:check; sleep 5; done",
                         "for f in *.mov; do ffmpeg -i $f $f.mp4; sleep 2; done",
                         "while true; do scrcpy --record x.mp4; sleep 5; done",
-                        'until [ "$(date +%H%M%S)" -ge 142100 ]; do sleep 5; done; cat /c/work/locks/phone.lock.d/owner.txt',
+                        'until [ "$(date +%H%M%S)" -ge 142100 ]; do sleep 5; done; '
+                        'cat /c/work/locks/phone.lock.d/owner.txt',
                         'python -c "import time,subprocess\nwhile True:\n    subprocess.run([\'adb\',\'devices\'])\n'
                         '    time.sleep(10)"'):
             with self.subTest(command=command[:40]):
                 self.assertEqual(self.run_hook(self.call(command=command)), "")
         self.assertEqual(self.log_lines(), [])
+
+    def test_the_documented_default_words_are_the_words_the_regex_matches(self):
+        documented = ("adb", "gradlew", "gradle", "ffmpeg", "scrcpy", "lock.d")
+        module = load(HOOK, "wait_warm_words")
+        pattern = re.compile(module.DEFAULT_PASS_RE, re.IGNORECASE)
+        # the regex holds exactly these six alternatives, and each documented word matches on its own
+        self.assertEqual(len(module.DEFAULT_PASS_RE.split("|")), len(documented))
+        for word in documented:
+            with self.subTest(word=word):
+                self.assertTrue(pattern.search("x %s y" % word), word)
+        # the words the docstring and the docs row name are the same six, so a doc edit that drifts fails here
+        docstring = module.__doc__.replace("\n", " ")
+        listed = re.search(r"The default words are (.*?) \(a lock folder", docstring).group(1)
+        self.assertEqual(re.split(r", | and ", listed), list(documented))
+        docs = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(HERE))), "docs", "CONTEXT-ECONOMICS.md")
+        with open(docs, encoding="utf-8") as handle:
+            row = next(line for line in handle if "claude/hooks/wait-warm.py" in line)
+        names = re.search(r"pass word is work that sleeps between its steps and passes: (.*?) by default", row).group(1)
+        self.assertEqual(re.findall(r"`([^`]+)`", names), list(documented))
 
     def test_a_whole_word_default_inside_a_longer_word_does_not_pass(self):
         # adb and gradle are whole words in DEFAULT_PASS_RE, and lock.d may not run on into a letter

@@ -58,9 +58,9 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MAX_MS = 170000
-DEFAULT_PASS = ("adb", "gradlew", "gradle", "ffmpeg", "scrcpy", "lock.d")
 # The match of the hook this one generalizes, word for word, less one machine's own lock tool: adb and gradle
-# whole, gradlew, ffmpeg and scrcpy anywhere, lock.d open on the left. DEFAULT_PASS names the words for the docs.
+# whole, gradlew, ffmpeg and scrcpy anywhere, lock.d open on the left. The docstring and
+# docs/CONTEXT-ECONOMICS.md name these six words, and a test holds them equal to what this pattern matches.
 DEFAULT_PASS_RE = r"\badb\b|gradlew|\bgradle\b|ffmpeg|scrcpy|lock\.d\b"
 CONFIG_NAME, OFF_NAME = "wait-warm.json", "wait-warm.off"
 BASH_LOOP_RE = re.compile(
