@@ -25,6 +25,9 @@ MAIN_TRANSCRIPT = "D:/work/agent-home/projects/C--work-x/%s.jsonl" % SESSION
 SUB_TRANSCRIPT = "D:/work/agent-home/projects/C--work-x/%s/subagents/agent-a1.jsonl" % SESSION
 LOOP = "for i in $(seq 1 50); do [ -f x.done ] && break; sleep 10; done"
 LOCK_WAIT = "for i in $(seq 1 18); do device_lock && break; sleep 30; done"
+# The detached form the reasons name on the system running the tests, and the one they must not name.
+WINDOWS_FORM, POSIX_FORM = "scripts/gate-detach.ps1 -Command", "nohup sh -c '<command>; echo $? > <exit file>' > <log>"
+HERE_FORM, OTHER_FORM = (WINDOWS_FORM, POSIX_FORM) if sys.platform.startswith("win") else (POSIX_FORM, WINDOWS_FORM)
 
 
 def load(path, name):
@@ -104,15 +107,17 @@ class Base(unittest.TestCase):
     def assertWaitDenied(self, out):
         reason = self.reason(out)
         self.assertTrue(reason.startswith("A subagent's prompt cache lives 5 minutes"), reason[:80])
-        for part in ("timeout at most 170000", "150 s", "gate-detach.ps1", "exit file"):
+        for part in ("timeout at most 170000", "150 s", HERE_FORM, "exit file"):
             self.assertIn(part, reason)
+        self.assertNotIn(OTHER_FORM, reason)
         return reason
 
     def assertMonitorDenied(self, out):
         reason = self.reason(out)
         self.assertTrue(reason.startswith("A subagent may not use Monitor"), reason[:80])
-        for part in ("foreground", "until", "timeout at most 170000", "150 s", "gate-detach.ps1", "exit file"):
+        for part in ("foreground", "until", "timeout at most 170000", "150 s", HERE_FORM, "exit file"):
             self.assertIn(part, reason)
+        self.assertNotIn(OTHER_FORM, reason)
         return reason
 
 
@@ -132,10 +137,17 @@ class Waits(Base):
         self.assertEqual(self.log_lines(), [])
 
     def test_each_subagent_marker_alone_is_enough(self):
-        for marker in ({"agent_id": "a1"}, {"agent_type": "reviewer"},
+        for marker in ({"agent_id": "a1"}, {"agent_id": "a1", "agent_type": "reviewer"},
                        {"transcript_path": SUB_TRANSCRIPT.replace("/", "\\")}, {"transcript_path": SUB_TRANSCRIPT}):
             with self.subTest(marker=marker):
                 self.assertWaitDenied(self.run_hook(self.call(agent=False, **marker)))
+
+    def test_a_main_session_started_with_agent_keeps_its_long_wait(self):
+        # `claude --agent reviewer` sends agent_type and no agent_id (hooks reference, Common input fields)
+        self.assertEqual(self.run_hook(self.call(agent=False, agent_type="reviewer")), "")
+        self.assertEqual(self.run_hook(self.call(agent=False, agent_type="reviewer", tool="PowerShell",
+                                                 command="while (-not (Test-Path x)) { Start-Sleep 20 }")), "")
+        self.assertEqual(self.log_lines(), [])
 
     def test_empty_agent_fields_are_a_main_session(self):
         self.assertEqual(self.run_hook(self.call(agent=False, agent_id="", agent_type=None)), "")
@@ -254,12 +266,33 @@ class PassWords(Base):
                 self.assertEqual(self.run_hook(self.call(command=command)), "")
         self.assertEqual(self.log_lines(), [])
 
-    def test_a_word_inside_a_longer_word_does_not_pass(self):
+    def test_a_whole_word_default_inside_a_longer_word_does_not_pass(self):
+        # adb and gradle are whole words in the house match, and lock.d may not run on into a letter
         for command in ("until curl -s http://loadbalancer/health; do sleep 5; done",
-                        "while ! test -f gradlewrapper.done; do sleep 5; done",
-                        "until [ -f unlock.done ]; do sleep 5; done"):
+                        "while ! test -f gradle2.done; do sleep 5; done",
+                        "until [ -f unlock.done ]; do sleep 5; done",
+                        "until [ -d x.lock.dir ]; do sleep 5; done"):
             with self.subTest(command=command):
                 self.assertWaitDenied(self.run_hook(self.call(command=command)))
+
+    def test_the_house_substring_defaults_pass_inside_a_longer_word(self):
+        # the house matches gradlew, ffmpeg and scrcpy anywhere and lock.d at the end of any word
+        for command in ("while ! test -f gradlewrapper.done; do sleep 5; done",
+                        "until [ -f xgradlew.ok ]; do sleep 5; done",
+                        "while ! test -f ffmpeg_cmd.done; do sleep 5; done",
+                        "until pgrep xscrcpy; do sleep 5; done",
+                        "until [ -f scrcpy_record.done ]; do sleep 5; done",
+                        "until mkdir /tmp/foolock.d; do sleep 5; done",
+                        "until [ ! -d devicelock.d/owner ]; do sleep 5; done"):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_hook(self.call(command=command)), "")
+        self.assertEqual(self.log_lines(), [])
+
+    def test_a_config_word_is_matched_whole(self):
+        self.config('{"pass": ["make"]}')
+        self.assertEqual(self.run_hook(self.call(command="while true; do make -C x; sleep 5; done")), "")
+        self.assertWaitDenied(self.run_hook(self.call(command="while true; do automake; sleep 5; done")))
+        self.assertWaitDenied(self.run_hook(self.call(command="until [ -f make_done ]; do sleep 5; done")))
 
     def test_the_config_adds_words(self):
         self.assertWaitDenied(self.run_hook(self.call(command=LOCK_WAIT, timeout=540000)))
@@ -303,9 +336,25 @@ class Monitor(Base):
                                    r"tool=Monitor timeout=-$" % SESSION)
 
     def test_each_subagent_marker_alone_is_enough(self):
-        for marker in ({"agent_id": "a1"}, {"agent_type": "bench"}, {"transcript_path": SUB_TRANSCRIPT}):
+        for marker in ({"agent_id": "a1"}, {"agent_id": "a1", "agent_type": "bench"},
+                       {"transcript_path": SUB_TRANSCRIPT}):
             with self.subTest(marker=marker):
                 self.assertMonitorDenied(self.run_hook(self.monitor(agent=False, **marker)))
+
+    def test_a_main_session_started_with_agent_keeps_its_monitor(self):
+        self.assertEqual(self.run_hook(self.monitor(agent=False, agent_type="reviewer")), "")
+        self.assertEqual(self.log_lines(), [])
+
+    def test_a_subagent_monitor_with_no_usable_input_is_denied(self):
+        for shape in ("missing", None, "text", []):
+            with self.subTest(shape=shape):
+                data = self.monitor()
+                if shape == "missing":
+                    del data["tool_input"]
+                else:
+                    data["tool_input"] = shape
+                self.assertMonitorDenied(self.run_hook(data))
+        self.assertEqual(len(self.log_lines()), 4)
 
     def test_whatever_its_command(self):
         for tool_input in ({"command": "sleep 1; echo ping", "description": "noop", "timeout_ms": 2000},
@@ -317,6 +366,21 @@ class Monitor(Base):
     def test_a_main_session_keeps_its_monitor(self):
         self.assertEqual(self.run_hook(self.monitor(agent=False)), "")
         self.assertEqual(self.log_lines(), [])
+
+
+class Detach(Base):
+    def test_the_detached_form_follows_the_system(self):
+        hook = load(HOOK, "wait_warm_detach_under_test")
+        windows = hook.detach("win32")
+        self.assertIn(WINDOWS_FORM, windows)
+        self.assertNotIn("nohup", windows)
+        for platform in ("darwin", "linux"):
+            with self.subTest(platform=platform):
+                posix = hook.detach(platform)
+                self.assertIn("nohup sh -c '<command>; echo $? > <exit file>' > <log> 2>&1 < /dev/null &", posix)
+                self.assertNotIn("gate-detach", posix)
+                self.assertIn("FOREGROUND call that returns at once", posix)
+                self.assertIn("exit file", posix)
 
 
 class Switches(Base):

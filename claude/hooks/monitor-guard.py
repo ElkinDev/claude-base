@@ -13,8 +13,9 @@ conditional notice, and the session, which knows what its command prints, decide
 Monitor first and then stop this one, so a red written between a stop and a re-arm is never lost.
 
 - Subagents get nothing: the advice would cost them a turn, and wait-warm.py denies a subagent's Monitor before it
-  runs. A subagent's payload carries agent_id or agent_type, or a transcript_path inside a `subagents` folder; the
-  test is the one of wait-warm.py and guard-background.py.
+  runs. A subagent's payload carries agent_id, or a transcript_path inside a `subagents` folder; the test is the one
+  of wait-warm.py and guard-background.py. A main session started with `--agent` carries agent_type alone and gets
+  the notice like any main session.
 - It never denies and never blocks: the only output is hookSpecificOutput with hookEventName and additionalContext.
 - Any internal failure exits 0 without output. Each notice is one line in monitor-guard.log beside this file
   (MONITOR_GUARD_LOG moves it); a log write that fails is ignored and the notice still goes out.
@@ -36,9 +37,12 @@ NOTICE = ("Each line this Monitor prints wakes this session for a turn that re-r
 
 
 def is_subagent(data):
-    """agent_id or agent_type in the payload, or a transcript under /subagents/ (as wait-warm.py reads it)."""
+    """agent_id in the payload, or a transcript under /subagents/ (as wait-warm.py reads it). Never agent_type alone:
+    the hooks reference (https://code.claude.com/docs/en/hooks, Common input fields) sends agent_type also to a main
+    session started with `claude --agent <name>`, while agent_id is the "Unique identifier for the subagent or
+    in-process teammate the hook fires in"."""
     transcript = str(data.get("transcript_path") or "").replace("\\", "/")
-    return bool(data.get("agent_id") or data.get("agent_type")) or "/subagents/" in transcript
+    return bool(data.get("agent_id")) or "/subagents/" in transcript
 
 
 def log(data):

@@ -187,6 +187,12 @@ class GuardTest(unittest.TestCase):
         payload["agent_id"] = "abc123"
         self.allowed(payload)
 
+    def test_an_orchestrator_pane_started_with_agent_is_still_the_pane(self):
+        # `claude --agent x` sends agent_type and no agent_id (hooks reference, Common input fields)
+        for payload in (self.bash('cat "%s"' % self.image), self.read(self.image)):
+            payload["agent_type"] = "reviewer"
+            self.assertIn("orchestrator", self.denial(payload))
+
     # ------------------------------------------------------------- size
     def test_a_sed_over_a_five_megabyte_file_is_denied(self):
         reason = self.denial(self.bash("sed -n '1,20000p' \"%s\"" % self.big))

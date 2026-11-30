@@ -6,7 +6,9 @@ Two rules, and nothing else is ever denied:
 1. Image files are denied when CLAUDE_ROLE is "orchestrator" and the call comes from the
    pane itself. A pane that coordinates does not need pixels; an agent it launches looks and
    reports. A subagent inherits the variable, so it is recognised by its payload instead:
-   agent_id or agent_type present, or a transcript_path under a subagents directory. An
+   agent_id present, or a transcript_path under a subagents directory. agent_type alone is not
+   a subagent: a pane started with `claude --agent <name>` carries it too, and is still the
+   pane itself. An
    unset CLAUDE_ROLE means "lane", which is allowed.
 2. Any text file above 48 KB, about 12k tokens, is denied unless the call already carries a
    limit of 400 lines or fewer. The reason names the size and the line count and offers the
@@ -144,7 +146,9 @@ def main():
             return 0
         role = (os.environ.get("CLAUDE_ROLE") or "lane").strip().lower()
         transcript = str(data.get("transcript_path") or "").replace("\\", "/")
-        is_subagent = bool(data.get("agent_id") or data.get("agent_type")) or "/subagents/" in transcript
+        # agent_id, never agent_type alone: a main session started with `claude --agent <name>` carries agent_type
+        # too (https://code.claude.com/docs/en/hooks, Common input fields), and that pane is the session itself.
+        is_subagent = bool(data.get("agent_id")) or "/subagents/" in transcript
         trace = os.environ.get("GUARD_READ_TRACE")
         if trace:
             with open(trace, "a", encoding="utf-8") as t:

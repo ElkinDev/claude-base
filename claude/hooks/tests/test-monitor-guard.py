@@ -121,7 +121,7 @@ class MainSession(Base):
 
 class Subagent(Base):
     def test_each_subagent_marker_alone_is_enough(self):
-        for marker in ({"agent_id": "a0b1c2d3e4f5a6b7c"}, {"agent_type": "general-purpose"},
+        for marker in ({"agent_id": "a0b1c2d3e4f5a6b7c"}, {"agent_id": "a1", "agent_type": "general-purpose"},
                        {"transcript_path": "D:\\work\\agent-home\\projects\\C--work-x\\%s\\subagents\\"
                                            "agent-a0b1c2d3e4f5a6b7c.jsonl" % SESSION},
                        {"transcript_path": "D:/work/agent-home/projects/C--work-x/s/subagents/agent-a1.jsonl"}):
@@ -131,6 +131,11 @@ class Subagent(Base):
 
     def test_empty_agent_fields_are_a_main_session(self):
         self.assertIsNotNone(self.run_hook(main_with(agent_id="", agent_type=None)))
+
+    def test_a_main_session_started_with_agent_gets_the_notice(self):
+        # `claude --agent reviewer` sends agent_type and no agent_id (hooks reference, Common input fields)
+        self.assertEqual(self.run_hook(main_with(agent_type="reviewer")), load().NOTICE)
+        self.assertEqual(len(self.log_lines()), 1)
 
 
 class Silent(Base):

@@ -251,11 +251,17 @@ class SeatBlockTest(unittest.TestCase):
     def test_a_subagent_payload_prints_no_seat_block(self):
         """A subagent of a seated session inherits the environment, so the variable is there and
         the payload is what tells them apart. An agent holds no chair."""
-        for field in ("agent_id", "agent_type"):
-            out = self.run_hook(self.env(CLAUDE_ROLE="orchestrator"), payload={field: "abc123"})
-            self.assertNotIn("Seat:", out, field)
-            self.assertNotIn(LOUD, out, field)
+        for payload in ({"agent_id": "abc123"}, {"agent_id": "abc123", "agent_type": "reviewer"}):
+            out = self.run_hook(self.env(CLAUDE_ROLE="orchestrator"), payload=payload)
+            self.assertNotIn("Seat:", out, payload)
+            self.assertNotIn(LOUD, out, payload)
             self.assertTrue(out.startswith("Rulings (last"), out[:60])
+
+    def test_a_session_started_with_agent_prints_its_seat_block(self):
+        """`claude --agent reviewer` sends agent_type and no agent_id (hooks reference, SessionStart
+        input): that pane is the session and holds its chair."""
+        out = self.run_hook(self.env(CLAUDE_ROLE="orchestrator"), payload={"agent_type": "reviewer"})
+        self.assertTrue(out.startswith("Seat: orchestrator"), out[:60])
 
     # --- where the block sits ---------------------------------------------
 

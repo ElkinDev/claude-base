@@ -4,6 +4,7 @@ stdin; GUARD_BACKGROUND_LOG puts its log in a temporary folder.
     python -I -B claude/hooks/tests/test-guard-background.py
     GUARD_BACKGROUND_PY=<path> python -I -B claude/hooks/tests/test-guard-background.py   # a staged copy (mutants)
 """
+import importlib.util
 import json
 import os
 import shutil
@@ -17,6 +18,16 @@ HOOK = os.environ.get("GUARD_BACKGROUND_PY") or os.path.join(os.path.dirname(HER
 SESSION = "11111111-2222-3333-4444-555555555555"
 MAIN_TRANSCRIPT = "D:/work/agent-home/projects/C--work-x/%s.jsonl" % SESSION
 SUB_TRANSCRIPT = "D:/work/agent-home/projects/C--work-x/%s/subagents/agent-a1.jsonl" % SESSION
+# The detached form the reason names on the system running the tests, and the one it must not name.
+WINDOWS_FORM, POSIX_FORM = "scripts/gate-detach.ps1 -Command", "nohup sh -c '<command>; echo $? > <exit file>' > <log>"
+HERE_FORM, OTHER_FORM = (WINDOWS_FORM, POSIX_FORM) if sys.platform.startswith("win") else (POSIX_FORM, WINDOWS_FORM)
+
+
+def load(path, name):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 class GuardBackground(unittest.TestCase):
@@ -53,6 +64,8 @@ class GuardBackground(unittest.TestCase):
         self.assertEqual(hso["permissionDecision"], "deny")
         self.assertIn("A subagent may not use run_in_background", hso["permissionDecisionReason"])
         self.assertIn("FOREGROUND", hso["permissionDecisionReason"])
+        self.assertIn(HERE_FORM, hso["permissionDecisionReason"])
+        self.assertNotIn(OTHER_FORM, hso["permissionDecisionReason"])
 
     def log_lines(self):
         try:
@@ -70,9 +83,26 @@ class GuardBackground(unittest.TestCase):
     def test_powershell_denied(self):
         self.assertDenied(self.run_hook(self.payload("Start-Sleep 400", tool="PowerShell")))
 
-    def test_agent_type_alone_is_a_subagent(self):
-        data = self.payload("make all", agent=False, agent_type="reviewer")
-        self.assertDenied(self.run_hook(data))
+    def test_agent_id_alone_is_a_subagent(self):
+        self.assertDenied(self.run_hook(self.payload("make all", agent=False, agent_id="a1")))
+
+    def test_agent_type_alone_is_a_main_session_started_with_agent(self):
+        # `claude --agent reviewer` sends agent_type and no agent_id (hooks reference, Common input fields)
+        self.assertEqual(self.run_hook(self.payload("make all", agent=False, agent_type="reviewer")), "")
+        self.assertEqual(self.log_lines(), [])
+
+    def test_the_detached_form_follows_the_system(self):
+        hook = load(HOOK, "guard_background_under_test")
+        windows = hook.reason("win32")
+        self.assertIn(WINDOWS_FORM, windows)
+        self.assertNotIn("nohup", windows)
+        for platform in ("darwin", "linux"):
+            with self.subTest(platform=platform):
+                posix = hook.reason(platform)
+                self.assertIn("nohup sh -c '<command>; echo $? > <exit file>' > <log> 2>&1 < /dev/null &", posix)
+                self.assertNotIn("gate-detach", posix)
+                self.assertEqual(posix.replace(hook.DETACH_EXAMPLE_POSIX, "X"),
+                                 windows.replace(hook.DETACH_EXAMPLE_WINDOWS, "X"))
 
     def test_subagents_transcript_is_a_subagent(self):
         data = self.payload("make all", agent=False, transcript_path=SUB_TRANSCRIPT.replace("/", "\\"))

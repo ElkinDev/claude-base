@@ -9,7 +9,11 @@ one, then the pulse, before the rulings: a full block at a session start, the co
 written ask after a compaction, and nothing to a subagent. With --rulings it prints the seat block,
 the asks, the planned ledger, the pulse and the rulings block and nothing else, which is what
 a SessionStart on startup, resume, clear or fork wires; stdin is read there too, because the
-payload is what tells a subagent from the session that launched it.
+payload is what tells a subagent from the session that launched it: agent_id, never agent_type
+alone, since a session started with `claude --agent <name>` carries agent_type too and is a
+session, not a subagent (https://code.claude.com/docs/en/hooks, Common input fields, and the
+SessionStart input, where agent_type is "present when you start Claude Code with
+claude --agent <name>").
 
 Both modes are gated on the board: a session whose folder is not under CLAUDE_BOARD_ROOT
 (and, when prefixes are configured, not under one of them) is handed nothing of the board,
@@ -47,6 +51,11 @@ CAP = 9000
 CAP_MARKER = "\n[recovery output capped]"
 DISK_TRUTH_CAP = 900
 DISK_TRUTH_MARKER = "\n[see the file for the rest]"
+
+
+def is_subagent(data):
+    """True for a subagent's payload: agent_id. agent_type alone is a session started with --agent."""
+    return bool(data.get("agent_id"))
 
 
 def head(path, lines):
@@ -251,7 +260,7 @@ def open_asks(data, cap=ASKS_CAP):
     leaves no room for that row the heading names the file alone, and a row that still does
     not fit prints clipped to the room left.
     """
-    if data.get("agent_id") or data.get("agent_type"):
+    if is_subagent(data):
         return ""
     try:
         pattern = os.environ.get("CLAUDE_DECISIONS_GLOB") or DECISIONS_GLOB
@@ -312,7 +321,7 @@ def pulse_block(data, max_lines=PULSE_MAX, room=CAP):
     """The pulse's lines under a heading, at most max_lines of them and room characters in all; when even the
     heading and one line do not fit, the pulse's summary line with PULSE_MORE, then PULSE_DROPPED; "" for a
     subagent's payload, a missing script, a run that fails or times out, or a room under PULSE_DROPPED. Never raises."""
-    if data.get("agent_id") or data.get("agent_type"):
+    if is_subagent(data):
         return ""
     script = os.environ.get("CLAUDE_PULSE_PY") or PULSE_PY
     try:
@@ -478,7 +487,7 @@ def seat_block(data):
     alone cannot tell them apart; the payload can, and an agent holds no chair, so a payload
     that names one prints nothing.
     """
-    if data.get("agent_id") or data.get("agent_type"):
+    if is_subagent(data):
         return ""
     name = seat()
     lines = [f"Seat: {name}" if name else "Seat: none (lane)"]
@@ -509,7 +518,7 @@ def planned_block(data, room=PLANNED_ROOM, compact=False):
     """The planned ledger's block for PLANNED_SEAT, at most `room` characters (a module that overruns its room is cut
     with PLANNED_MORE, so it never takes the rulings' room); "" for a subagent, another seat or no module at the
     default path; one PLANNED_FAILED line for a configured module that is missing or raises. Never raises."""
-    if data.get("agent_id") or data.get("agent_type") or seat() != PLANNED_SEAT:
+    if is_subagent(data) or seat() != PLANNED_SEAT:
         return ""
     configured = os.environ.get("CLAUDE_PLANNED_PY")
     script = configured or PLANNED_PY

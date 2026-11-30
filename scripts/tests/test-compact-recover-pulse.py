@@ -110,6 +110,13 @@ def main():
             return all("Pulse (python " not in run(hook, args, agent, base)[1] for args in (["--rulings"], []))
         check("an agent's payload gets no pulse at either entry", no_pulse_for_an_agent)
 
+        def pulse_for_a_session_started_with_agent():
+            # `claude --agent reviewer` sends agent_type and no agent_id (hooks reference, SessionStart input)
+            started = dict(payload, agent_type="reviewer")
+            return all("Pulse (python " in run(hook, args, started, base)[1] for args in (["--rulings"], []))
+        check("a session started with --agent (agent_type, no agent_id) gets its pulse at both entries",
+              pulse_for_a_session_started_with_agent)
+
         def off_board():
             off = dict(payload, cwd=tmp)
             envo = dict(base, CLAUDE_BOARD_ROOT=os.path.join(tmp, "board"))

@@ -130,6 +130,13 @@ def main():
             return all("Planned ledger" not in o for o in outs) and all("Rulings (last" in o for o in seated)
         check("an agent, another seat and a folder off the board get no ledger block at either entry", nobody_else)
 
+        def a_session_started_with_agent():
+            # `claude --agent reviewer` sends agent_type and no agent_id (hooks reference, SessionStart input)
+            rc, out = run(["--rulings"], dict(start, agent_type="reviewer"), base)
+            return rc == 0 and STUB_HEAD + " room=2800 compact=False\n#3 a dated row" in out
+        check("a session started with --agent (agent_type, no agent_id) keeps its ledger block",
+              a_session_started_with_agent)
+
         def default_path():
             home = os.path.join(tmp, "home")
             env = dict(base, USERPROFILE=home, HOME=home)

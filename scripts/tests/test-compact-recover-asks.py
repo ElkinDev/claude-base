@@ -202,11 +202,18 @@ class OpenAsksCase(unittest.TestCase):
         self.assertFalse(block.endswith(MARKER))
 
     def test_a_subagent_gets_no_asks_at_either_entry_and_the_rulings_still_print(self):
-        for extra in ({"agent_type": "reviewer"}, {"agent_id": "a0000000000000000"}):
+        for extra in ({"agent_id": "a1", "agent_type": "reviewer"}, {"agent_id": "a0000000000000000"}):
             for payload, args in ((self.payload, ("--rulings",)), (self.compact, ())):
                 out = self.run_hook(dict(payload, **extra), args=args)
                 self.assertNotIn("Open owner asks", out)
                 self.assertIn(RULINGS_HEADING, out)
+
+    def test_a_session_started_with_agent_gets_its_asks_at_both_entries(self):
+        # `claude --agent reviewer` sends agent_type and no agent_id (hooks reference, SessionStart input)
+        for payload, args in ((self.payload, ("--rulings",)), (self.compact, ())):
+            out = self.run_hook(dict(payload, agent_type="reviewer"), args=args)
+            self.assertIn("Open owner asks", out)
+            self.assertIn(RULINGS_HEADING, out)
 
     def test_no_decisions_file_means_no_block_and_the_rulings_still_print(self):
         out = self.run_hook(self.payload, args=("--rulings",), decisions_glob=self.tmp + "/none-*.md")
