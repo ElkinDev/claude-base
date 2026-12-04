@@ -1,5 +1,6 @@
-"""idle-floor.py: Stop hook for the orchestrator seat. It refuses a turn end when fewer than IDLE_FLOOR (default 3)
-Agent-tool subagents are in flight, inside the working hours, at most once per 10 minutes per session.
+"""idle-floor.py: Stop hook for the orchestrator seat. It refuses a turn end when fewer than IDLE_FLOOR (default 1, so
+only a turn end with no subagent live) Agent-tool subagents are in flight, inside the working hours, at most once per
+10 minutes per session.
 
 Why: an orchestrator can end its turn with no subagents in flight while work is still owed, and idle-guard.py only
 guards a busy work mutex. This hook asks for the next lanes first. Number to read it by: minutes per working day with
@@ -15,7 +16,9 @@ Monitors and shells are not subagents and never count here.
 A refusal prints {"decision": "block", "reason": ...} when live < floor, local time is in [IDLE_FLOOR_OPEN,
 IDLE_FLOOR_CLOSE) (HH:MM, default 08:00 and 21:15) and no refusal was printed for the session in the last 10 minutes. Log: idle-floor.log beside this hook (IDLE_FLOOR_LOG), one line per Stop
 evaluated: time, session, BLOCK or PASS, why, live ids.
-Settings: IDLE_FLOOR (floor, default 3), IDLE_FLOOR_OPEN, IDLE_FLOOR_CLOSE. Test hooks: IDLE_FLOOR_NOW (epoch seconds for the clock), IDLE_FLOOR_STATE, IDLE_FLOOR_LOG, IDLE_FLOOR_FLOOR.
+Settings: IDLE_FLOOR (floor, default 1; set it to 3 to refuse any turn end under three live subagents, the earlier
+default), IDLE_FLOOR_OPEN, IDLE_FLOOR_CLOSE. Test hooks: IDLE_FLOOR_NOW (epoch seconds for the clock), IDLE_FLOOR_STATE,
+IDLE_FLOOR_LOG, IDLE_FLOOR_FLOOR (read before IDLE_FLOOR and wins over it; 0 turns the refusal off).
 """
 import importlib.util
 import json
@@ -30,7 +33,7 @@ GUARD_PATH = HOOKS + "/idle-guard.py"
 LOG = os.environ.get("IDLE_FLOOR_LOG") or HOOKS + "/idle-floor.log"
 STATE_DIR = os.environ.get("IDLE_FLOOR_STATE") or HOOKS + "/idle-floor-state"
 ROLE = os.environ.get("IDLE_FLOOR_ROLE") or "orchestrator"
-FLOOR = int(os.environ.get("IDLE_FLOOR_FLOOR") or os.environ.get("IDLE_FLOOR") or 3)
+FLOOR = int(os.environ.get("IDLE_FLOOR_FLOOR") or os.environ.get("IDLE_FLOOR") or 1)
 NOW = os.environ.get("IDLE_FLOOR_NOW")
 MAX_AGE = 7200.0
 REFUSE_GAP = 600.0

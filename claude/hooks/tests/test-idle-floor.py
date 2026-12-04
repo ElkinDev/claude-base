@@ -53,7 +53,7 @@ class IdleFloor(unittest.TestCase):
             for i in range(finished):
                 handle.write(ended(i, self.ts))
 
-    def run_hook(self, payload=None, now=None, role="orchestrator", sid="11111111-aaaa"):
+    def run_hook(self, payload=None, now=None, role="orchestrator", sid="11111111-aaaa", settings=None):
         data = {"session_id": sid, "transcript_path": self.tpath}
         data.update(payload or {})
         env = dict(os.environ, CLAUDE_ROLE=role, IDLE_FLOOR_NOW=str(now or self.now),
@@ -64,6 +64,7 @@ class IdleFloor(unittest.TestCase):
         env.pop("IDLE_FLOOR_OPEN", None)
         env.pop("IDLE_FLOOR_CLOSE", None)
         env.update(getattr(self, "opening", {}))
+        env.update(settings or {})
         done = subprocess.run([sys.executable, "-I", HOOK], input=json.dumps(data).encode(), env=env,
                               capture_output=True, timeout=60)
         self.assertEqual(done.returncode, 0)
@@ -73,15 +74,33 @@ class IdleFloor(unittest.TestCase):
         self.transcript(0)
         out = json.loads(self.run_hook())
         self.assertEqual(out["decision"], "block")
-        self.assertTrue(out["reason"].startswith("0 subagents in flight, under the floor of 3:"))
+        self.assertTrue(out["reason"].startswith("0 subagents in flight, under the floor of 1:"))
 
-    def test_two_live_blocks_ended_ones_not_counted(self):
-        self.transcript(2, finished=2)
-        self.assertIn("2 subagents in flight", json.loads(self.run_hook())["reason"])
+    def test_ended_ones_not_counted(self):
+        self.transcript(0, finished=2)
+        self.assertIn("0 subagents in flight", json.loads(self.run_hook())["reason"])
+
+    def test_one_live_passes_by_default(self):
+        self.transcript(1, finished=2)
+        self.assertEqual(self.run_hook(), "")
 
     def test_three_live_passes(self):
         self.transcript(3)
         self.assertEqual(self.run_hook(), "")
+
+    def test_floor_of_three_from_the_environment(self):
+        self.transcript(2, finished=2)
+        for n, name in enumerate(("IDLE_FLOOR", "IDLE_FLOOR_FLOOR")):
+            out = json.loads(self.run_hook(sid="3333333%d-aaaa" % n, settings={name: "3"}))
+            self.assertTrue(out["reason"].startswith("2 subagents in flight, under the floor of 3:"), name)
+        self.transcript(3)
+        self.assertEqual(self.run_hook(sid="44444444-aaaa", settings={"IDLE_FLOOR": "3"}), "")
+
+    def test_idle_floor_floor_wins_and_zero_turns_it_off(self):
+        self.transcript(1)
+        self.assertEqual(self.run_hook(sid="55555555-aaaa", settings={"IDLE_FLOOR": "3", "IDLE_FLOOR_FLOOR": "1"}), "")
+        self.transcript(0)
+        self.assertEqual(self.run_hook(sid="66666666-aaaa", settings={"IDLE_FLOOR_FLOOR": "0"}), "")
 
     def test_stop_hook_active_passes(self):
         self.transcript(0)
