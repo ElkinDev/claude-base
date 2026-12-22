@@ -57,6 +57,8 @@ reproduction, a walkthrough. Not for a still image or a GIF, which you can open 
    later turn.
 4. If the Metadata lists a silent track, say so to the user: the recorder probably did not
    capture that side, and its speech is missing from the transcript.
+5. Write a line or a frame that cannot be read as not readable. Never guess what was said, who
+   says it, who is shown or what kind of audio it is.
 
 ## What it costs
 
@@ -77,7 +79,9 @@ faster-whisper and openai-whisper in `--engine-python` (`--model` as a model nam
 `large-v3`), then FFmpeg's whisper filter (a ggml model file; it ran at 0.3 to 0.5x real time per
 stream, its cues can start up to 20 s early, and it takes no prompt). The model is always the
 user's choice; a small model costs accuracy (Whisper tiny differed from large-v3 on about 15
-percent of the words of one meeting).
+percent of the words of one meeting). Sung words need the largest model: Whisper base turned a
+sung lyric into gibberish that large-v3 read whole, so for a song or a clip with singing say so
+and ask for large-v3.
 
 - 0: done; the digest path is printed.
 - 2: bad arguments (a `--tracks` number past the last audio stream), or ffmpeg and ffprobe not
