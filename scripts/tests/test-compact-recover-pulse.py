@@ -83,8 +83,8 @@ def main():
                     CLAUDE_LANE_STATE_SCRIPT=os.path.join(tmp, "no-lane-state.py"),
                     CLAUDE_LANE_STATE_SHEET=os.path.join(tmp, "law.md"), PYTHONIOENCODING="utf-8",
                     CLAUDE_PULSE_PY=fifteen, CLAUDE_BOARD_ROOT=tmp, CLAUDE_BRIEFS_DIR=briefs,
-                    CLAUDE_PLANNED_PY=no_planned)
-        for name in ("CLAUDE_LANDINGS_FILE", "CLAUDE_BOARD_PREFIXES"):
+                    CLAUDE_PLANNED_PY=no_planned, CLAUDE_VERDICTS_PY=no_planned)
+        for name in ("CLAUDE_LANDINGS_FILE", "CLAUDE_BOARD_PREFIXES", "CLAUDE_PROJECT_DIR"):
             base.pop(name, None)
         payload = {"session_id": "pin00000-0000", "cwd": tmp, "source": "startup"}
         compact = dict(payload, source="compact")
