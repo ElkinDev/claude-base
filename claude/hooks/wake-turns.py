@@ -164,8 +164,8 @@ def log_notice(session, transcript, n):
 def run(data):
     if not isinstance(data, dict):
         return None
-    if data.get("agent_id") or data.get("agent_type"):
-        return None             # a subagent: the rule is for main sessions
+    if data.get("agent_id"):
+        return None             # a subagent: the rule is for main sessions, one started with --agent included
     session = str(data.get("session_id") or "")
     transcript = data.get("transcript_path") or ""
     if not session or not transcript or not re.match(r"^[A-Za-z0-9_-]+$", session):

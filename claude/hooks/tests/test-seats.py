@@ -334,8 +334,12 @@ class ClosingNoticeTest(unittest.TestCase):
         self.assertEqual(self.run_hook(role="lane"), "")
 
     def test_a_subagent_of_a_seated_session_is_told_nothing(self):
-        for field in ("agent_id", "agent_type"):
-            self.assertEqual(self.run_hook(**{field: "abc123"}), "", field)
+        for payload in ({"agent_id": "abc123"}, {"agent_id": "abc123", "agent_type": "reviewer"}):
+            self.assertEqual(self.run_hook(**payload), "", payload)
+
+    def test_a_seat_started_with_agent_is_told_like_any_other(self):
+        # `claude --agent reviewer` sends agent_type and no agent_id (hooks reference, Common input fields)
+        self.assertEqual(self.run_hook(agent_type="reviewer"), NOTICE % "22:00")
 
     def test_the_round_closes_two_hours_after_the_hour(self):
         """The round does not shut at the hour, because a session still typing past it is what

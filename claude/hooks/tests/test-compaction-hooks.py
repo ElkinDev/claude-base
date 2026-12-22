@@ -173,6 +173,19 @@ class CompactionHooksTest(unittest.TestCase):
         self.assertEqual(out, "")
         self.assertFalse(os.path.isdir(self.ckpt))
 
+    def test_a_session_started_with_agent_keeps_its_checkpoint_and_its_summary(self):
+        # `claude --agent reviewer` sends agent_type and no agent_id (hooks reference, Common input fields)
+        code, out, err = self.run_hook(PRE, self.payload(agent_type="reviewer"))
+        self.assertEqual(code, 0, err)
+        files = self.checkpoints()
+        self.assertEqual(len(files), 1)
+        self.assertTrue(files[0].endswith(f"-{SESSION[:8]}-auto.md"), files[0])
+        self.assertIn(files[0], out, "the summary instructions name the checkpoint")
+        code, _, err = self.run_hook(POST, self.payload(hook_event_name="PostCompact", agent_type="reviewer",
+                                                        compact_summary="text"))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(glob.glob(os.path.join(self.ckpt, "*-summary.md"))), 1)
+
     def test_precompact_subagent_opt_in_tags_the_file_and_reads_its_own_transcript(self):
         env = self.env(CLAUDE_CHECKPOINT_SUBAGENTS="1")
         code, out, _ = self.run_hook(PRE, self.payload(agent_id="abc123", agent_type="reviewer"), env=env)

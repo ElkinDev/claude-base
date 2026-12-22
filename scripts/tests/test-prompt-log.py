@@ -246,12 +246,22 @@ class PromptLogTest(PromptLogCase):
     def test_recover_prints_nothing_for_an_agent_even_with_a_log(self):
         """An agent's brief is all it reads; the session's typed prompts are not its input."""
         self.append("orden del asiento")
-        for extra in ({"agent_type": "reviewer"}, {"agent_id": "a0000000000000000"}):
+        for extra in ({"agent_id": "a1", "agent_type": "reviewer"}, {"agent_id": "a0000000000000000"}):
             for source in ("compact", "startup"):
                 code, out, err = run_hook(self.payload("", source=source, **extra), self.checkpoints,
                                           args=["--recover"])
                 self.assertEqual(code, 0, err)
                 self.assertEqual(out, "", "an agent payload %r got the prompts at %s" % (extra, source))
+
+    def test_recover_gives_the_prompts_back_to_a_session_started_with_agent(self):
+        # `claude --agent reviewer` sends agent_type and no agent_id (hooks reference, Common input fields)
+        self.append("orden del asiento")
+        code, out, err = run_hook(self.payload("", source="compact", agent_type="reviewer"), self.checkpoints,
+                                  args=["--recover"])
+        self.assertEqual(code, 0, err)
+        lines = [line for line in out.split("\n") if line]
+        self.assertEqual(lines[0], HEADER + self.log + ":")
+        self.assertEqual(self.text_of(lines[1]), "orden del asiento")
 
     # --------------------------------------------------------------- never blocks a prompt
     def test_malformed_stdin_exits_zero_and_prints_nothing(self):

@@ -310,10 +310,11 @@ def prune(folder):
 
 def subagent_of(data):
     """(agent_id, is_subagent). A subagent's payload carries agent_id and agent_type while
-    transcript_path still names the parent session's transcript."""
+    transcript_path still names the parent session's transcript. agent_type alone is a main
+    session started with --agent."""
     agent_id = str(data.get("agent_id") or "")
     transcript = str(data.get("transcript_path") or "").replace("\\", "/")
-    return agent_id, bool(agent_id or data.get("agent_type") or "/subagents/" in transcript)
+    return agent_id, bool(agent_id or "/subagents/" in transcript)
 
 
 def fit_lines(lines, room):

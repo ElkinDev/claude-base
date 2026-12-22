@@ -175,10 +175,17 @@ class WakeTurns(Base):
     def test_subagent_input_nothing(self):
         self.wake_to(2)
         self.turn()
-        for key, value in (("agent_id", "a123"), ("agent_type", "general-purpose")):
-            payload = {"session_id": SESSION, "transcript_path": self.path, "tool_name": "Bash", key: value}
-            self.assertEqual(self.run_hook(payload), "")
+        payload = {"session_id": SESSION, "transcript_path": self.path, "tool_name": "Bash", "agent_id": "a123"}
+        self.assertEqual(self.run_hook(payload), "")
+        self.assertEqual(self.run_hook(dict(payload, agent_type="general-purpose")), "")
         self.assertEqual(self.log_lines(), [])
+
+    def test_a_session_started_with_agent_is_a_main_session(self):
+        # `claude --agent reviewer` sends agent_type and no agent_id (hooks reference, Common input fields)
+        self.wake_to(2)
+        self.turn()
+        self.assertNotice(self.run_hook({"session_id": SESSION, "transcript_path": self.path, "tool_name": "Bash",
+                                         "agent_type": "reviewer"}), 3)
 
     def test_missing_transcript(self):
         payload = {"session_id": SESSION, "transcript_path": os.path.join(self.tmp, "nope.jsonl"),

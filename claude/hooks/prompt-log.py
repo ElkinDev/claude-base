@@ -159,7 +159,7 @@ def closing_notice(data):
     CLAUDE_TEST_NOW replaces the clock, so the cases around the edge of the window are exact
     rather than a suite that has to be run at nine in the evening.
     """
-    if data.get("agent_id") or data.get("agent_type"):
+    if data.get("agent_id"):  # agent_type alone is a session started with --agent, which can hold a chair
         return ""
     if not entry_text(data.get("prompt")):
         return ""
@@ -251,8 +251,8 @@ def typed_entry(line, marker):
 
 def recover(data):
     # An agent never gets the session's typed prompts at its own start: its brief is all it
-    # reads, and append() refuses agents the same way.
-    if data.get("agent_id") or data.get("agent_type"):
+    # reads, and append() refuses agents the same way. agent_type alone is a session started with --agent.
+    if data.get("agent_id"):
         return 0
     path = log_path(data)
     if not path:
