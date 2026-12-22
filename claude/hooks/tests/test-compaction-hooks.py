@@ -213,6 +213,33 @@ class CompactionHooksTest(unittest.TestCase):
         self.assertEqual(len(files), 10)
         self.assertTrue(os.path.basename(files[-1]).startswith("2026") or os.path.basename(files[-1]) > "20250101-000044")
 
+    def test_a_long_git_listing_never_cuts_the_subagents_or_the_last_words(self):
+        pre = load("precompact_long_listing", PRE)
+        listing = [f"- repo-{n:04d}: branch main, tip abc1234, 1 uncommitted file" for n in range(3000)]
+        pre.disk_truth = lambda cwd: list(listing)
+        text = pre.build(self.payload())[0]
+        self.assertLessEqual(len(text.encode("utf-8")), pre.MAX_FILE_BYTES)
+        self.assertNotIn("[checkpoint capped]", text)
+        self.assertIn("Review the widget branch", text)
+        self.assertIn("Building the widget now, tip is abc1234.", text)
+        kept = [line for line in text.split("\n") if line.startswith("- repo-")]
+        self.assertEqual(kept, listing[:len(kept)])
+        self.assertGreater(len(kept), 900)
+        self.assertIn(f"(disk truth cut at the checkpoint cap: {3000 - len(kept)} more lines; run git status in the "
+                      "repositories above for the rest)", text)
+
+    def test_a_short_git_listing_is_printed_whole_with_no_cut_note(self):
+        pre = load("precompact_short_listing", PRE)
+        pre.disk_truth = lambda cwd: ["- repo: branch main", "- other: branch dev"]
+        text = pre.build(self.payload())[0]
+        self.assertIn("## Disk truth\n- repo: branch main\n- other: branch dev\n\n## Subagents of this session", text)
+        self.assertNotIn("disk truth cut", text)
+
+    def test_the_summary_is_asked_for_the_verdicts_still_open(self):
+        code, out, _ = self.run_hook(PRE, self.payload())
+        self.assertEqual(code, 0)
+        self.assertIn("every verdict the user gave on a deliverable still open", out)
+
     def test_precompact_never_fails_on_garbage_stdin(self):
         code, out, _ = self.run_hook(PRE, None, raw="this is not json")
         self.assertEqual(code, 0)

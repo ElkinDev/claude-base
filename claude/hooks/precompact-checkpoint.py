@@ -43,6 +43,7 @@ MAX_ROOTS = 12
 MAX_DIRTY_LINES = 40
 MAX_SUBAGENTS = 12
 MAX_FILE_BYTES = 64 * 1024
+CUT_NOTE_ROOM = 160  # bytes kept for the line fit_lines writes when it leaves lines out
 TAIL_BYTES = 4 * 1024 * 1024
 
 INSTRUCTIONS = (
@@ -50,7 +51,9 @@ INSTRUCTIONS = (
     "source of truth for repositories, branches, tips and uncommitted files, so do not paraphrase "
     "git state, point at the file. Write the summary for continuation, not for reading: "
     "1. The open task and the exact next step, as one imperative sentence. "
-    "2. Every decision taken since the previous compaction, with its reason, one line each. "
+    "2. Every decision taken since the previous compaction, with its reason, one line each, and every verdict the user "
+    "gave on a deliverable still open (rejected, liked, approved, a version of another), carried over from the "
+    "previous summary, with the line that records it when there is one. "
     "3. Every rule or constraint the user stated, verbatim when short. "
     "4. Every running or awaited item: background commands, agents, timers, watchers, locks, and "
     "which of them do not survive a process restart. "
@@ -313,6 +316,20 @@ def subagent_of(data):
     return agent_id, bool(agent_id or data.get("agent_type") or "/subagents/" in transcript)
 
 
+def fit_lines(lines, room):
+    """The lines that fit whole in `room` bytes; when some do not, a last line says how many were left out."""
+    out, used = [], 0
+    for n, line in enumerate(lines):
+        size = len(line.encode("utf-8")) + 1
+        if used + size > room - CUT_NOTE_ROOM:
+            out.append(f"(disk truth cut at the checkpoint cap: {len(lines) - n} more lines; run git status in the "
+                       "repositories above for the rest)")
+            break
+        out.append(line)
+        used += size
+    return out
+
+
 def build(data):
     session_id = str(data.get("session_id") or "unknown")
     transcript_path = str(data.get("transcript_path") or "")
@@ -340,10 +357,18 @@ def build(data):
         "Written by the PreCompact hook without running a model. Git state below is the truth at",
         "the moment of compaction; the summary must point here instead of paraphrasing it.",
     ]
+    # The git listing prints first but takes only what the cap leaves after the other sections: in a folder of many
+    # repositories it filled the cap on its own and cut the last words, which no other file holds. Git runs first
+    # because it is the slow part and its deadline is counted from the start.
+    disk = disk_truth(cwd)
+    agents = subagents(transcript_path, session_id) if transcript_path else ["(no transcript path in the payload)"]
+    words = last_words(read_rows_tail(words_path)) if words_path and os.path.isfile(words_path) else ["(transcript not readable)"]
+    fixed = "\n".join(header + ["", "## Disk truth", "", "## Subagents of this session"] + agents
+                      + ["", "## Last words before compaction"] + words) + "\n"
     sections = [
-        ("## Disk truth", disk_truth(cwd)),
-        ("## Subagents of this session", subagents(transcript_path, session_id) if transcript_path else ["(no transcript path in the payload)"]),
-        ("## Last words before compaction", last_words(read_rows_tail(words_path)) if words_path and os.path.isfile(words_path) else ["(transcript not readable)"]),
+        ("## Disk truth", fit_lines(disk, MAX_FILE_BYTES - len(fixed.encode("utf-8")))),
+        ("## Subagents of this session", agents),
+        ("## Last words before compaction", words),
     ]
     parts = header
     for title, lines in sections:
