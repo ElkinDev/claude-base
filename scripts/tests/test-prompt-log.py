@@ -30,15 +30,16 @@ BLOCK_CAP = 6000
 BOM = b"\xef\xbb\xbf"
 
 
-def run_hook(payload, checkpoint_dir, args=()):
+def run_hook(payload, checkpoint_dir, args=(), **extra_env):
     env = dict(os.environ)
     env["PYTHONIOENCODING"] = "utf-8"
     env["CLAUDE_CHECKPOINT_DIR"] = checkpoint_dir
     # The hook prints one line in the closing round of a seated session, so a suite run from a
     # seated pane late in the day would read that line as output the cases below forbid. The
     # closing round has its own suite, claude/hooks/tests/test-seats.py.
-    for name in ("CLAUDE_ROLE", "CLAUDE_CLOSING_HOUR", "CLAUDE_TEST_NOW"):
+    for name in ("CLAUDE_ROLE", "CLAUDE_CLOSING_HOUR", "CLAUDE_TEST_NOW", "CLAUDE_PROMPT_LOG_MARKERS"):
         env.pop(name, None)
+    env.update(extra_env)
     process = subprocess.run(
         [sys.executable, HOOK] + list(args),
         input=payload if isinstance(payload, bytes) else json.dumps(payload).encode("utf-8"),
@@ -51,7 +52,9 @@ def run_hook(payload, checkpoint_dir, args=()):
             process.stderr.decode("utf-8", "replace"))
 
 
-class PromptLogTest(unittest.TestCase):
+class PromptLogCase(unittest.TestCase):
+    """A log in a temporary folder, and the hook run against it; no test of its own."""
+
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="prompt-log-")
         self.checkpoints = os.path.join(self.tmp, "cp")
@@ -84,6 +87,8 @@ class PromptLogTest(unittest.TestCase):
     def text_of(self, line):
         return line.split(" ", 3)[3]
 
+
+class PromptLogTest(PromptLogCase):
     # --------------------------------------------------------------- one prompt, one line
     def test_a_prompt_appends_one_stamped_line_and_creates_the_folder(self):
         self.append("  hola\n  dos lineas  ")
@@ -258,6 +263,82 @@ class PromptLogTest(unittest.TestCase):
     def test_malformed_stdin_in_recover_mode_exits_zero(self):
         code, out, err = run_hook(b"not json", self.checkpoints, args=["--recover"])
         self.assertEqual(code, 0, err)
+
+
+class RecoverCutTest(PromptLogCase):
+    """What --recover prints of an entry that a script or another session sent into the pane."""
+
+    PEER = '<cross-session-message from="s1" from-name="lane-login-0921">%s</cross-session-message>'
+    CUT = ("[entries left out, only script or session messages: %d; words typed after an untagged one are in the"
+           " file]")
+
+    def shown(self, *prompts, **env):
+        for prompt in prompts:
+            self.append(prompt)
+        code, out, err = run_hook(self.payload(""), self.checkpoints, args=["--recover"], **env)
+        self.assertEqual(code, 0, err)
+        lines = out.split("\n")
+        self.assertEqual(lines[0], HEADER + self.log + ":")
+        return [self.text_of(line) if STAMP.match(line) else line for line in lines[1:]]
+
+    def test_the_last_ten_typed_prompts_are_kept_not_the_last_ten_entries(self):
+        os.makedirs(self.checkpoints)
+        with open(self.log, "w", encoding="utf-8", newline="\n") as handle:
+            for index in range(12):
+                for text in ("typed %d" % index, self.PEER % "lane landed", "[automated nightly 08:00] 3 rows due"):
+                    handle.write("- 2026-09-01 10:%02d %s\n" % (index, text))
+        # 20, not 24: the count covers the entries read back to the oldest one shown
+        self.assertEqual(["typed %d" % index for index in range(2, 12)] + [self.CUT % 20], self.shown())
+
+    def test_the_file_itself_keeps_every_message(self):
+        self.shown("typed", "[automated nightly] 3 rows due")
+        self.assertEqual(["typed", "[automated nightly] 3 rows due"], [self.text_of(line) for line in self.lines()])
+
+    def test_a_tagged_message_is_cut_by_its_tags_and_the_words_around_it_stay(self):
+        self.assertEqual(["before [message cut: lane landed] after"],
+                         self.shown("before " + self.PEER % "lane landed" + " after"))
+
+    def test_a_message_from_a_seat_is_a_relay_and_stays_whole(self):
+        for name in ("analyst-1221-0800", "orchestrator"):
+            text = '<cross-session-message from="s1" from-name="%s">do the login first</cross-session-message>' % name
+            self.assertEqual(text, self.shown(text)[-1])
+
+    def test_a_task_notification_after_typed_words_is_cut(self):
+        self.assertEqual(["go on [message cut: agent x done] now"],
+                         self.shown("go on <task-notification>agent x done</task-notification> now"))
+
+    def test_an_automated_message_is_cut_to_the_end_of_the_entry(self):
+        text = "[automated nightly 08:00] the ledger has rows that are due today and need a decision"
+        self.assertEqual(["look first [message cut: the ledger has rows that are due today and need a decision]"],
+                         self.shown("look first " + text))
+
+    def test_a_long_cut_piece_keeps_sixty_characters(self):
+        shown = self.shown("go " + self.PEER % ("w" * 80))
+        self.assertEqual(["go [message cut: " + "w" * 60 + "...]"], shown)
+
+    def test_words_typed_after_an_untagged_message_go_with_it_and_the_block_says_so(self):
+        """Nothing marks where an untagged message ends, so the block counts the entry it left out."""
+        self.assertEqual(["first", self.CUT % 1], self.shown("first", "[automated nightly] 3 rows due yes, do them"))
+
+    def test_an_automated_message_pasted_inside_tags_ends_with_the_tag(self):
+        text = "<pasted_content>[automated nightly] 3 rows due</pasted_content> do them"
+        self.assertEqual(["[message cut: 3 rows due] do them"], self.shown(text))
+        plain = "<pasted_content>the log I found</pasted_content>"
+        self.assertEqual(plain, self.shown(plain)[-1])
+
+    def test_a_tag_the_entry_cap_left_open_is_cut_to_the_end(self):
+        shown = self.shown("go " + self.PEER % ("w" * 3000))
+        self.assertEqual(["go [message cut: " + "w" * 60 + "...]"], shown)
+
+    def test_the_environment_names_more_untagged_markers(self):
+        prompts = ("typed about the deploy-bot: it is late", "deploy-bot: build 12 is up", "look (deploy) deploy: no")
+        self.assertEqual(list(prompts), self.shown(*prompts))
+        shutil.rmtree(self.checkpoints)
+        shown = self.shown(*prompts, CLAUDE_PROMPT_LOG_MARKERS=" build-bot: ; deploy-bot: build ;; ")
+        self.assertEqual([prompts[0], prompts[2], self.CUT % 1], shown)
+
+    def test_a_session_with_nothing_typed_prints_the_count_alone(self):
+        self.assertEqual([self.CUT % 1], self.shown(self.PEER % "lane landed"))
 
 
 class SettingsWiringTest(unittest.TestCase):
