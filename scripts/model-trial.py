@@ -43,6 +43,8 @@ PROJECTS = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.p
 PRICES = {
     "claude-sonnet-5-5": (2.0, 2.5, 4.0, 0.10, 10.0),
     "claude-opus-5-5": (4.0, 5.0, 8.0, 0.20, 20.0),
+    "claude-sonnet-5-6": (2.0, 2.5, 4.0, 0.10, 10.0),
+    "claude-opus-5-6": (4.0, 5.0, 8.0, 0.20, 20.0),
 }
 IMPLEMENTING = ("implementer", "implementer-light")
 TAG_RE = re.compile(r"^(?:lane\s+)?([a-z][a-z0-9]{2,9})\b", re.I)

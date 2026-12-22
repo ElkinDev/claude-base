@@ -278,7 +278,7 @@ the project command after a kit update that changes them:
 - `bulk-reader` reads large files whole on a small model and answers one orientation question
 - `designer` UI and design deliverables from the design brief and the feature specs
 - `implementer` implements a feature or sprint slice strictly from the written specs
-- `implementer-light` the same at lower effort, for mechanical slices (tests, strings, docs, renames)
+- `implementer-light` the same on the sonnet alias, at lower effort, for mechanical slices (tests, strings, docs, renames)
 - `reviewer` adversarial review of a branch diff before merge; a disposition, never a fix
 
 The kit's `settings.json` names the session model `opus`, not `opus[1m]`. Under the 200k cap
@@ -291,7 +291,7 @@ described by this version's model catalog" and a headless `claude -p` run fails 
 `settings.json.new`, and every `cc` profile keeps its own model through the profile sync (it prints
 `settings: model stays ...`). In those files change `"model": "opus[1m]"` to `"model": "opus"` by hand.
 
-Every definition names its model by alias (`opus`, `haiku`), never by a versioned id. An alias
+Every definition names its model by alias (`opus`, `sonnet`, `haiku`), never by a versioned id. An alias
 resolves inside the running Claude Code binary to a model that binary supports, so the kit keeps
 working on a machine that has not updated yet, and it follows a new model without a kit commit. A
 versioned id is a local choice, for instance to keep the reviewer on a different model than the

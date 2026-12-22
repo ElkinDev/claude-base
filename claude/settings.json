@@ -4,6 +4,11 @@
   },
   "model": "opus",
   "effortLevel": "xhigh",
+  "modelSettings": {
+    "claude-opus-5-6": {
+      "effortLevel": "xhigh"
+    }
+  },
   "tui": "fullscreen",
   "theme": "dark",
   "skipDangerousModePermissionPrompt": true,

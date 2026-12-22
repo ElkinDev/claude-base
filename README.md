@@ -44,9 +44,10 @@ claude/                     -> installs into ~/.claude
                             background and wait guards, and the Monitor notice
                             (docs/CONTEXT-ECONOMICS.md, section 7)
   agents/                   seven agent definitions with their skills preloaded: analyst, bench,
-                            designer, implementer, implementer-light and reviewer on the opus alias,
-                            bulk-reader on haiku (INSTALL.md says why aliases and not versioned
-                            ids); -Sdd copies them into a project as well
+                            designer, implementer and reviewer on the opus alias,
+                            implementer-light on sonnet, bulk-reader on haiku (INSTALL.md
+                            says why aliases and not versioned ids); -Sdd copies them into a
+                            project as well
   seats/                    two seat files, orchestrator and analyst: the chair a long-lived session
                             holds, appended to its system prompt by the launcher (docs/SEATS.md)
   tools/                    record.py: append, amend or swap a record in any file from a payload on
@@ -289,7 +290,9 @@ The base ships opinionated personal defaults you should review before adopting:
   `skipDangerousModePermissionPrompt: true`. That trades safety prompts for speed, and it is what
   the delivery skills assume. Install with `-Permissions ask` to keep the prompts instead, or change
   it later per project. `docs/PERMISSIONS.md` explains what you are trading and how to switch.
-- `model`, `effortLevel`, `theme`, and `tui` are personal preferences; adjust to taste.
+- `model`, `effortLevel`, `modelSettings`, `theme`, and `tui` are personal preferences; adjust to taste.
+  `modelSettings` holds the effort of one model id: a new model starts at its own default (medium on
+  Opus 5.6 and Sonnet 5.6) until it has an entry (docs/ACCOUNTS.md, "An effort per role").
 - The house style is English, Conventional Commits, no em-dashes, and no AI attribution. It is a
   default, not a law; relax it in your project profile if you disagree.
 

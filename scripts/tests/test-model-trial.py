@@ -16,7 +16,7 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.environ.get("MODEL_TRIAL_PY") or os.path.join(os.path.dirname(HERE), "model-trial.py")
-CHEAP, STRONG = "claude-sonnet-5-5", "claude-opus-5-5"
+CHEAP, STRONG = "claude-sonnet-5-6", "claude-opus-5-6"
 
 
 class ModelTrialTest(unittest.TestCase):
