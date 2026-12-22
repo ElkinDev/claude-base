@@ -3,11 +3,13 @@
     python owner-asked.py <word> [<word> ...] [--since YYYY-MM-DD] [--max N] [--all-rows]
 
 Finds the lines that carry the words, case and accent insensitive; a word also matches inside a longer one, so
-"resume" finds "resumes" and "cafe" finds "café". With one or two different words (a repeated word counts once) a
-line must carry every one. With three or more it must carry at least half of them, rounded up, and each hit prints
-how many it carries ([3/6]), best first: a session searches a topic in two languages in one call, and a register row
-is often in one language while the owner's words are in another, so a line carrying every word is rare and an
-answered question looks new. Five sources, each optional (a source that is not on disk is skipped):
+"resume" finds "resumes" and "cafe" finds "café"; an inflected word is the exception, see Inflections. Stop words
+("the", "of") are left out and named on the first line, unless the query has nothing else. With one or two different
+words (a repeated word counts once) a line must carry every one. With three or more it must carry at least half of
+them, rounded up, and each hit prints how many it carries ([3/6]), best first: a session searches a topic in two
+languages in one call, and a register row is often in one language while the owner's words are in another, so a line
+carrying every word is rare and an answered question looks new. Five sources, each optional (a source that is not on
+disk is skipped):
   - rulings.md under the evidence root, the register: the rows of the kinds that carry owner answers, [owner],
     [decision], [product] and [design] by default (--all-rows: every row). Both row shapes count,
     "- YYYY-MM-DD HH:MM [kind]" written by hand and "YYYY-MM-DD HH:MM [kind]" as scripts/row.sh writes it; the
@@ -26,16 +28,27 @@ bare number of seven digits or more, such as an eight-digit date, cannot be sear
 A date later than today never dates a line (a line that names a future deadline would otherwise sort first in
 every search). Output is UTF-8 whatever the console's codepage.
 
+Inflections. An English ending (-ing, -ed, -es, -s) is cut from a word made of letters alone when four or more stay,
+and the stem is matched from a word start to a word end, alone or with one of those endings or -e, -er, -ers, -ings:
+"images" finds "image" and "imaging", never "imagination". The word as typed takes the same endings, so "alias" still finds
+"aliases". A word with nothing to cut, a shorter one and an id or a path are searched as written, inside longer words
+too.
+
+Under the hits, at most five lines marked "rare" carry fewer words than a hit needs but half of the query's weight or
+more, when three or more words were given. A word weighs log(lines found / lines carrying it), and in a line that has
+it as typed, by the lines that have it as typed. So an answer that carries only the one rare word of the question is
+seen, and the hits keep their order.
+
 Search one question at a time: a search that carries five questions needs half of all their words on one line and
 misses a one-question answer. On a miss, up to five near lines follow, the lines that carry a rare word (one carried by
 at most 25 lines of the searched window, --since included), the lines carrying more rare words first, then the rarer,
 then the newest, each printed as 'near <date> <source>:<line>: [<rare words>] <text>'; read them before asking.
 
-When the owner writes in another language than the register, search the topic in both. Prints one line per hit, the
-most words carried first, then newest first: date, source:line, the count of words carried when three or more
-different words were given, the line cut to 320 characters. Exit 0 on a hit, 1 on none, 2 on a usage error. A hit
-that answers the question is applied and cited instead of asking; a question still asked cites this command and what
-it printed.
+When the owner writes in another language than the register, search the topic in both, and add that language's stop
+words and endings with the variables below. Prints one line per hit, the most words carried first, then the most
+carried as typed, then newest first: date, source:line, the count of words carried when three or more different words
+were given, the line cut to 320 characters. Exit 0 on a hit, 1 on none, 2 on a usage error. A hit that answers the
+question is applied and cited instead of asking; a question still asked cites this command and what it printed.
 
 Serves quality (fewer questions the owner already answered) and token reduction (each repeat costs an owner turn
 and a session turn).
@@ -47,12 +60,16 @@ Environment:
                       CLAUDE_CONFIG_DIR or ~/.claude
   OWNER_ASKED_KINDS   the register kinds searched without --all-rows, comma separated;
                       default owner,decision,product,design
+  OWNER_ASKED_STOP, OWNER_ASKED_SUFFIXES, OWNER_ASKED_ENDINGS   words and endings of another language, comma
+                      separated, added to the English lists: stop words, suffixes cut from a query word (each is an
+                      ending too), and endings a stem may take
   CLAUDE_RULINGS_FILE, CLAUDE_LANDINGS_FILE   the register and the landings file when they do not sit at the
                       evidence root, the same variables the state sheet and the board read
 """
 import argparse
 import datetime
 import glob
+import math
 import os
 import re
 import sys
@@ -72,6 +89,8 @@ DATE = re.compile(r"(20\d\d-\d\d-\d\d)")
 ROW = re.compile(r"^(?:- )?(20\d\d-\d\d-\d\d) [0-9x]{2}:[0-9x]{2} \[([A-Za-z0-9_-]+)\]")
 REPORT_ROW = re.compile(r"^\|\s*[A-Za-z]+-\d+\s*\|")
 CUT = 320
+RARE_MAX = 5  # lines printed under the hits that carry fewer words but half of the query's weight
+STEM_MIN = 4  # a suffix is cut only while this many letters stay, so "uses" and "red" are searched whole
 NEAR, RARE = 5, 25  # on a miss: near lines printed, and a word carried by at most RARE lines is rare
 HEAD = 22  # a memory line takes its own date only when the date opens it ("Superseded 2026-01-05 ...")
 HEX = re.compile(r"\b[0-9a-f]{7,40}\b")  # commit hashes: a word found only inside one is not a hit
@@ -79,6 +98,48 @@ HEX = re.compile(r"\b[0-9a-f]{7,40}\b")  # commit hashes: a word found only insi
 
 def fold(s):
     return "".join(c for c in unicodedata.normalize("NFKD", s) if not unicodedata.combining(c)).lower()
+
+
+def listed(variable):
+    """The folded entries of a comma separated environment variable."""
+    return tuple(e for e in (fold(v.strip()) for v in (os.environ.get(variable) or "").split(",")) if e)
+
+
+# Query words that carry no topic. A word is matched inside longer words, so "he" is found in "the" and "when" and
+# would count toward the half on almost every line.
+STOP = frozenset(("a", "the", "of", "to", "and", "or", "in", "on", "is", "it", "an", "for", "his", "he", "my")
+                 + listed("OWNER_ASKED_STOP"))
+# The longest first, so "-es" is tried before "-s". The "e" ending is there because "-es", "-ed" and "-ing" cut
+# "images", "imaged" and "imaging" to "imag".
+SUFFIXES = tuple(sorted(("ing", "ed", "es", "s") + listed("OWNER_ASKED_SUFFIXES"), key=len, reverse=True))
+ENDINGS = SUFFIXES + ("e", "er", "ers", "ings") + listed("OWNER_ASKED_ENDINGS")
+
+
+def stem(word):
+    """The folded word less the longest suffix that leaves STEM_MIN letters; a name, a path or an id is kept whole."""
+    if word.isalpha():
+        for suffix in SUFFIXES:
+            if word.endswith(suffix) and len(word) - len(suffix) >= STEM_MIN:
+                return word[: -len(suffix)]
+    return word
+
+
+def query_words(raw):
+    """({stem: the folded forms typed}, [stop words left out]) of a query, in its order. A query made only of stop
+    words keeps them, so a deliberate search for one still runs."""
+    folded = [fold(w) for w in raw if w.strip()]
+    kept = [w for w in folded if w not in STOP]
+    dropped = list(dict.fromkeys(w for w in folded if w in STOP)) if kept else []
+    typed = {}
+    for w in kept or folded:
+        typed.setdefault(stem(w), set()).add(w)
+    return typed, dropped
+
+
+def whole(forms, endings=()):
+    """A compiled pattern for any of the forms as a whole word, each with at most one of the endings."""
+    return re.compile(r"(?<![a-z0-9])(?:%s)(?:%s)?(?![a-z0-9])" % tuple(
+        "|".join(re.escape(e) for e in some) for some in (sorted(forms), endings)))
 
 
 def lines_of(path):
@@ -184,30 +245,56 @@ def main(argv):
         ap.error("--since takes YYYY-MM-DD")
     if a.max < 1:
         ap.error("--max takes a whole number of 1 or more")
-    words = list(dict.fromkeys(fold(w) for w in a.words if w.strip()))  # a repeated word counts once
+    typed, dropped = query_words(a.words)
+    words = list(typed)  # a repeated word counts once
     if not words:
         ap.error("give at least one word that is not blank")
     need = len(words) if len(words) <= 2 else (len(words) + 1) // 2
-    hits, partial = [], []
+    # A stem nobody typed is matched by its endings, and the line that has a typed form as a whole word is told apart:
+    # the form weighs by its own count and breaks ties. A word typed as its own stem is matched as a substring.
+    stems = {w: whole({w} | typed[w], ENDINGS) for w in words if w not in typed[w]}
+    forms = {w: {f: whole({f}) for f in typed[w]} for w in stems}
+    found, df = [], {}  # df: the lines that carry each word, and each typed form of a stem, as (word, form)
     for day, src, n, text in candidates(a.all_rows):
         if a.since and day and day < a.since:
             continue
         folded = HEX.sub(" ", fold(text))
-        carried = [w for w in words if w in folded]
+        carried = [w for w in words if (stems[w].search(folded) if w in stems else w in folded)]
+        if carried:
+            as_typed = [(w, f) for w in carried if w in stems for f in typed[w] if forms[w][f].search(folded)]
+            found.append((carried, as_typed, day or "", src, n, text))
+            for key in carried + as_typed:
+                df[key] = df.get(key, 0) + 1
+    weight = {key: math.log((len(found) + 1) / count) for key, count in df.items()}
+    half = sum(weight[w] for w in words if w in weight) / 2
+    hits, partial, rare = [], [], []
+    for carried, as_typed, day, src, n, text in found:
         k = len(carried)
-        if k < need:
-            if carried:
-                partial.append((carried, day or "", src, n, text))
+        flat = re.sub(r"\s+", " ", text).strip()
+        if k >= need:
+            exact = sum(1 for w in carried if w not in stems or any(w == of for of, _ in as_typed))
+            hits.append((k, exact, day, src, n, flat))
             continue
-        hits.append((k, day, src, n, re.sub(r"\s+", " ", text).strip()))
-    hits.sort(key=lambda h: (h[0], h[1], h[2], h[3]), reverse=True)
+        partial.append((carried, day, src, n, text))
+        carries = sum(max([weight[w]] + [weight[key] for key in as_typed if key[0] == w]) for w in carried)
+        if len(words) > 2 and carries >= half:
+            rare.append((round(carries, 6), day, src, n, carried, flat))
+    hits.sort(reverse=True)
+    rare.sort(key=lambda r: r[:4], reverse=True)
     try:
-        for k, day, src, n, text in hits[: a.max]:
+        if dropped:
+            print("(left out of the search, no topic: %s; searched: %s)" % (" ".join(dropped), " ".join(words)))
+        for k, _, day, src, n, text in hits[: a.max]:
             cut = text if len(text) <= CUT else text[: CUT - 6] + " [cut]"
             count = " [%d/%d]" % (k, len(words)) if len(words) > 2 else ""
             print("%s %s:%d:%s %s" % (day or "----------", src, n, count, cut))
         if len(hits) > a.max:
             print("... %d more; narrow with another word or --since" % (len(hits) - a.max))
+        if hits and rare:
+            print("fewer words, rarest first (each carries half of the query's weight or more):")
+            for _, day, src, n, carried, text in rare[:RARE_MAX]:
+                cut = text if len(text) <= CUT else text[: CUT - 6] + " [cut]"
+                print("rare %s %s:%d: [%s] %s" % (day or "----------", src, n, ",".join(carried), cut))
     except OSError:  # a reader that stops early (| head): BrokenPipeError, or EINVAL on Windows; not a failed search
         try:
             os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())  # so the exit flush cannot raise again

@@ -123,7 +123,7 @@ The check is not decoration: a missing append file is a hard launch failure, `Er
 
 ## Scripts the seat text names
 
-A seat file is prompt, so a script it names has to exist on the machine for that law to run. Both seats write their register rows through `scripts/row.sh` and, before any question to the owner, search what the owner already answered with `scripts/owner-asked.py`, in the language the owner writes in and in English; a hit is applied and cited instead of asking. The orchestrator writes every review, fix and notes brief of a lane round with `scripts/brief-gen.py` and checks a hand-written brief of any other shape with `scripts/brief-check.py`. A machine without one of these scripts still gets the seat; the law that names the missing script is the one to adapt in the local copy of the seat file.
+A seat file is prompt, so a script it names has to exist on the machine for that law to run. Both seats write their register rows through `scripts/row.sh` and, before any question to the owner, search what the owner already answered with `scripts/owner-asked.py`, in the language the owner writes in and in English; a hit is applied and cited instead of asking. The search leaves out English stop words and matches English inflections; `OWNER_ASKED_STOP`, `OWNER_ASKED_SUFFIXES` and `OWNER_ASKED_ENDINGS` add those of the owner's language. The orchestrator writes every review, fix and notes brief of a lane round with `scripts/brief-gen.py` and checks a hand-written brief of any other shape with `scripts/brief-check.py`. A machine without one of these scripts still gets the seat; the law that names the missing script is the one to adapt in the local copy of the seat file.
 
 ## What a seat is not
 
