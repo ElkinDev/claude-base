@@ -339,7 +339,7 @@ The names `two-round.py` reads, in a folder named `reviews` (any case), are the 
 
 - a review is `[review-]<piece>[-r<N>]-<YYYY-MM-DD>.md`, for example `review-login-form-r2-2026-10-23.md`; its verdict is the first of BLOCK, CLEAR, PASS or FAIL in its first 40 lines, and BLOCK or FAIL counts as a block;
 - a diagnosis is `diagnosis-<piece>-<YYYY-MM-DD>.md` in the same folder (the notice names the exact file to write); one named after the problem instead also counts when its first line names the piece;
-- only files changed in the last 7 days count, and only reviews newer than the newest diagnosis of the piece.
+- only files changed in the last 7 days count, and only reviews after every diagnosis of the piece: by the day and the round in the names when both carry `-r<N>`, else by file time.
 
 A project that keeps a periodic waste check can read each hook's log beside its own counts: a hook whose count
 does not move in two windows is not earning its notice: take it out of `settings.json`, and a line in
