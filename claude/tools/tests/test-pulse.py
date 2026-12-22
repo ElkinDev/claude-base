@@ -1,6 +1,6 @@
 """Pins for claude/tools/pulse.py: each mechanism status from its trigger and use globs, the ledger warnings that
-stand or recur with their keys, the --max cut, and the exit codes for a missing input, a malformed register line and
-a usage error.
+stand or recur with their keys, the backup copies past their limit, the --max cut, and the exit codes for a missing
+input, a malformed register line and a usage error.
 
     python test-pulse.py
     PULSE_PY=<p> python test-pulse.py    # against a staged copy
@@ -57,11 +57,14 @@ def main():
         if log_lines is not None:
             with open(log, "w", encoding="utf-8", newline="\n") as fh:
                 fh.write("\n".join(log_lines) + "\n")
-        return dict(os.environ, PULSE_ROOT=root, PULSE_REGISTER=reg, PULSE_LOG=log, PYTHONIOENCODING="utf-8")
+        env = dict(os.environ, PULSE_ROOT=root, PULSE_REGISTER=reg, PULSE_LOG=log, PYTHONIOENCODING="utf-8")
+        for name in ("PULSE_BACKUPS", "PULSE_BACKUP_DAYS"):
+            env.pop(name, None)
+        return env
 
-    def run(env, *args):
+    def run(env, *args, timeout=60):
         return subprocess.run([sys.executable, SCRIPT] + list(args), capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", env=env, timeout=60)
+                              errors="replace", env=env, timeout=timeout)
 
     later = (dt.date.today() + dt.timedelta(days=30)).isoformat()
     today = dt.date.today().isoformat()
@@ -174,6 +177,90 @@ def main():
                     and "[pulse:log-missing]" in loud.stdout and "CLAUDE_LEDGER_DIR" in loud.stdout)
         check("--if-set prints nothing and exits 0 with no register; with one it prints as always, and a missing log "
               "names CLAUDE_LEDGER_DIR", if_set)
+
+        def ago(days):
+            return time.time() - days * 86400
+
+        def backup_lines(env, *args):
+            r = run(env, *args)
+            return r.returncode, [x for x in r.stdout.splitlines() if "backup" in x]
+
+        def backups_due():
+            env = setup(head + reg_line("d1", "t/*", "none"), [], files=[
+                ("db/shop-1.dump", ago(9)), ("db/shop-2.dump", ago(5.5)), ("db/other.txt", None),
+                ("zip/a.zip", ago(1.5)), ("empty/readme.txt", None), ("db/shop-new.dump/part", None)])
+            root = env["PULSE_ROOT"]
+            specs = ["Shop DB=db/shop-*.dump", "site=" + os.path.join(root, "zip", "*.zip"), "photos=empty/*.zip",
+                     "gone=no-folder/*.zip"]
+            code, lines = backup_lines(dict(env, PULSE_BACKUPS=os.pathsep.join(specs)))
+            out = run(dict(env, PULSE_BACKUPS=os.pathsep.join(specs))).stdout.splitlines()
+            stamp = dt.datetime.fromtimestamp(ago(5.5)).strftime("%Y-%m-%d")
+            return (code == 0 and len(lines) == 3 and out[1:4] == lines
+                    and lines[0].startswith("DUE backup Shop DB: the newest copy, shop-2.dump, is from " + stamp)
+                    and lines[0].endswith(", 5 days old (limit 2) [pulse:backup-shop-db]")
+                    and lines[1] == "DUE backup photos: no file matches %s/empty/*.zip [pulse:backup-photos]"
+                    % root.replace("\\", "/")
+                    and lines[2].startswith("DUE backup gone: the folder ")
+                    and lines[2].endswith("cannot be read (FileNotFoundError) [pulse:backup-gone]"))
+        check("PULSE_BACKUPS: one DUE line per label for a newest copy past two days, none at all or an unreadable "
+              "folder, first in the block; a fresh one prints nothing and a folder is no copy; exit code unchanged",
+              backups_due)
+
+        def backups_limit():
+            env = dict(setup(head, [], files=[("db/a.dump", ago(5.5))]), PULSE_BACKUPS="db=db/*.dump")
+            fine, tight = backup_lines(dict(env, PULSE_BACKUP_DAYS="6")), backup_lines(dict(env, PULSE_BACKUP_DAYS="0.5"))
+            wrong = backup_lines(dict(env, PULSE_BACKUP_DAYS="weekly"))
+            return (fine == (0, []) and tight[0] == 0 and "(limit 0.5) [pulse:backup-db]" in tight[1][0]
+                    and wrong[1][0] == "DUE backup limit: PULSE_BACKUP_DAYS is 'weekly', not a number of days; 2 used "
+                                       "[pulse:backup-limit]" and "(limit 2) [pulse:backup-db]" in wrong[1][1])
+        check("PULSE_BACKUP_DAYS moves the limit; a value that is no number is named and 2 is used", backups_limit)
+
+        def backups_limit_not_finite():
+            env = dict(setup(head, [], files=[("db/a.dump", ago(30))]), PULSE_BACKUPS="db=db/*.dump")
+            for raw in ("nan", "inf", "-inf", "-1"):
+                code, lines = backup_lines(dict(env, PULSE_BACKUP_DAYS=raw))
+                if not (code == 0 and len(lines) == 2 and lines[0] == "DUE backup limit: PULSE_BACKUP_DAYS is %r, not "
+                        "a number of days; 2 used [pulse:backup-limit]" % raw
+                        and "(limit 2) [pulse:backup-db]" in lines[1]):
+                    return False
+            return True
+        check("a PULSE_BACKUP_DAYS that is not finite or is negative is named and 2 is used", backups_limit_not_finite)
+
+        def backups_long_path_prefix():
+            env = setup(head, [])
+            gone = "\\\\?\\" + os.path.join(tmp, "nofolder", "*.zip")
+            r = run(dict(env, PULSE_BACKUPS="db=" + gone), timeout=20)
+            lines = [x for x in r.stdout.splitlines() if "backup" in x]
+            return r.returncode == 0 and len(lines) == 1 and lines[0].endswith("[pulse:backup-db]")
+        if os.name == "nt":  # only there does the prefix keep the "?" that reads as magic on every parent
+            check("a glob with the long path prefix that matches nothing ends and names its backup",
+                  backups_long_path_prefix)
+
+        def backups_order_as_documented():
+            env = setup(head + "a line with no fields\n", [])
+            out = run(dict(env, PULSE_BACKUPS="db=db/*.dump")).stdout.splitlines()
+            doc = " ".join(run(env, "--help").stdout.split())
+            return ("[pulse:register-" in out[1] and "[pulse:backup-db]" in out[2]
+                    and "come after the register's problem lines and before the mechanisms" in doc)
+        check("the backup lines follow the register's problem lines, and --help says so", backups_order_as_documented)
+
+        def backups_malformed():
+            env = dict(setup(head, []), PULSE_BACKUPS=os.pathsep.join(["just-a-path/*.zip", " ", "=x/*.zip", "db="]))
+            code, lines = backup_lines(env)
+            return code == 0 and [x.split(" [")[0] for x in lines] == [
+                "DUE backup %s: not a <label>=<glob> entry of PULSE_BACKUPS" % e
+                for e in ("just-a-path/*.zip", "=x/*.zip", "db=")]
+        check("an entry with no label or no glob is named, a blank one is skipped", backups_malformed)
+
+        def backups_off_by_default_and_without_a_register():
+            env = setup(head, [])
+            gone = dict(env, PULSE_REGISTER=os.path.join(tmp, "no-register.md"), PULSE_BACKUPS="db=db/*.dump")
+            quiet, asked = backup_lines(env), run(gone, "--if-set")
+            return (quiet == (0, []) and asked.returncode == 0
+                    and asked.stdout.splitlines() == ["DUE backup db: the folder %s/db cannot be read (FileNotFoundError)"
+                                                      " [pulse:backup-db]" % env["PULSE_ROOT"].replace("\\", "/")])
+        check("no PULSE_BACKUPS prints no backup line; with it, a session start on a machine with no register prints "
+              "the backup lines alone", backups_off_by_default_and_without_a_register)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print("%d of %d OK" % (sum(results), len(results)))

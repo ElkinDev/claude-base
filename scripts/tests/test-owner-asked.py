@@ -15,7 +15,8 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.environ.get("OWNER_ASKED_PY") or os.path.join(HERE, "..", "owner-asked.py")
 SCRUBBED = ("OWNER_ASKED_ROOT", "OWNER_ASKED_MEMORY", "OWNER_ASKED_KINDS", "EVIDENCE_ROOT", "CLAUDE_CONFIG_DIR",
-            "CLAUDE_RULINGS_FILE", "CLAUDE_LANDINGS_FILE")
+            "CLAUDE_RULINGS_FILE", "CLAUDE_LANDINGS_FILE", "OWNER_ASKED_STOP", "OWNER_ASKED_SUFFIXES",
+            "OWNER_ASKED_ENDINGS")
 
 RULINGS = (
     "# register\n"
@@ -403,6 +404,106 @@ def main():
             rc, out = run(root, mem, "repo-guard", "security", "zebra")
             return rc == 0 and "near " not in out
         check("a search with a hit prints no near lines", no_near_on_a_hit)
+
+        def stop_words_left_out():
+            # row 8 carries "on", "the" and "ruleset": counted, that is 3 of 4 and a hit; left out, two words remain
+            # and a line must carry both
+            rc, out = run(root, mem, "on", "the", "ruleset", "zebra")
+            rc2, out2 = run(root, mem, "The", "ruleset")
+            said = "(left out of the search, no topic: %s; searched: %s)\n"
+            return (rc == 1 and out.startswith(said % ("on the", "ruleset zebra")) and rc2 == 0
+                    and out2.startswith(said % ("the", "ruleset") + "2026-01-12 rulings.md:8: "))
+        check("stop words are left out of the count and named on the first line", stop_words_left_out)
+
+        def only_stop_words():
+            rc, out = run(root, mem, "the")
+            return rc == 0 and "left out" not in out and "rulings.md:8:" in out
+        check("a query of stop words alone keeps them", only_stop_words)
+
+        def hit_lines(r, m, *words, **kw):
+            rc, out = run(r, m, *words, **kw)
+            return rc, [ln.split(".md:")[1].split(":")[0] for ln in out.splitlines() if ln[:2] == "20"]
+
+        words_world = near_world("stems", [
+            "- 2026-01-01 the gallery image stays", "- 2026-01-02 imagination and reimaged rows",
+            "- 2026-01-03 two aliases kept", "- 2026-01-04 a user can use it", "- 2026-01-05 the sm-app build",
+            "- 2026-01-06 landscape only", "- 2026-01-07 imaging row", "- 2026-01-08 imaged row",
+            "- 2026-01-09 imager row", "- 2026-01-10 imagers row", "- 2026-01-11 imagings row"])
+
+        def inflections_meet():
+            return hit_lines(*words_world, "images") == (0, ["11", "10", "9", "8", "7", "1"])
+        check("an inflected word finds the other forms of its stem, never inside a longer word", inflections_meet)
+
+        def typed_as_is_is_a_substring():
+            return (hit_lines(*words_world, "imag") == (0, ["11", "10", "9", "8", "7", "2", "1"])
+                    and hit_lines(*words_world, "land", "landing") == (0, ["6"]))
+        check("a word typed as its own stem still matches inside a longer word", typed_as_is_is_a_substring)
+
+        def an_s_that_is_no_plural():
+            return hit_lines(*words_world, "alias") == (0, ["3"])
+        check("a word that ends in s and is no plural still finds its own plural", an_s_that_is_no_plural)
+
+        def short_words_and_ids_whole():
+            return hit_lines(*words_world, "uses") == (1, []) and hit_lines(*words_world, "sm-apps") == (1, [])
+        check("a stem under four letters and an id with a dash are searched as written", short_words_and_ids_whole)
+
+        def typed_form_breaks_ties():
+            r, m = near_world("typed", ["- 2026-01-01 the gates closed", "- 2026-01-05 one gate closed",
+                                        "- 2026-01-03 all gates closed"])
+            return hit_lines(r, m, "gates") == (0, ["3", "1", "2"]) and hit_lines(r, m, "gate") == (0, ["2", "3", "1"])
+        check("among lines with the same count the typed form leads, then the newest", typed_form_breaks_ties)
+
+        def rare_lines(out):
+            lines = out.splitlines()
+            head = "fewer words, rarest first (each carries half of the query's weight or more):"
+            return lines[lines.index(head) + 1:] if head in lines else []
+
+        def rare_under_the_hits():
+            # ten lines carry the two common words and are the hits; line 1 carries only the rare one, line 2 only a
+            # common one, which is under half of the query's weight
+            r, m = near_world("under", ["- 2026-01-01 quokka said once", "- 2026-01-02 story alone"] +
+                              ["- 2026-01-1%d story post row" % (i % 10) for i in range(10)])
+            rc, out = run(r, m, "story", "post", "quokka")
+            hits = out.split("fewer words")[0].splitlines()
+            return (rc == 0 and len(hits) == 10 and all(" [2/3] " in ln for ln in hits) and rare_lines(out) ==
+                    ["rare 2026-01-01 drafts/owner-decisions-2026-01-20.md:1: [quokka] - 2026-01-01 quokka said once"])
+        check("under the hits, a line with fewer words but half of the query's weight is printed as rare",
+              rare_under_the_hits)
+
+        def rare_five_at_most():
+            r, m = near_world("fiverare", ["- 2026-01-0%d quokka row" % d for d in range(1, 8)] +
+                              ["- 2026-01-10 story post row %d" % i for i in range(40)])
+            rc, out = run(r, m, "story", "post", "quokka", "--max", "2")
+            return (rc == 0 and "... 38 more" in out
+                    and [ln.split(".md:")[1].split(":")[0] for ln in rare_lines(out)] == ["7", "6", "5", "4", "3"])
+        check("rare lines: five at most, newest first at the same weight, whatever --max says", rare_five_at_most)
+
+        def typed_rare_form_weighs_by_itself():
+            # the stem is on 30 lines and would weigh under half; the typed form is on line 1 alone
+            r, m = near_world("formw", ["- 2026-01-01 it was glowing"] +
+                              ["- 2026-01-02 glow row %d" % i for i in range(29)] +
+                              ["- 2026-01-10 story post row %d" % i for i in range(30)])
+            rc, out = run(r, m, "story", "post", "glowing")
+            return rc == 0 and [ln.split(".md:")[1].split(":")[0] for ln in rare_lines(out)] == ["1"]
+        check("rare lines: a typed form weighs by its own count, not its stem's", typed_rare_form_weighs_by_itself)
+
+        def no_rare_for_two_words():
+            r, m = near_world("tworare", ["- 2026-01-01 quokka said once", "- 2026-01-02 story quokka"] +
+                              ["- 2026-01-03 story row %d" % i for i in range(10)])
+            rc, out = run(r, m, "story", "quokka")
+            return rc == 0 and len(out.splitlines()) == 1
+        check("with one or two words no rare lines follow", no_rare_for_two_words)
+
+        def another_language():
+            r, m = near_world("lang", ["- 2026-01-01 vous parlez du menu", "- 2026-01-02 ils parlaient du menu",
+                                       "- 2026-01-03 la langue parl\u00e9e ici", "- 2026-01-04 one image"])
+            lang = {"OWNER_ASKED_STOP": "les, nous", "OWNER_ASKED_SUFFIXES": "ons,aient,",
+                    "OWNER_ASKED_ENDINGS": "ez,\u00e9e"}
+            rc, out = run(r, m, "les", "parlons", **lang)
+            return (hit_lines(r, m, "parlons") == (1, []) and hit_lines(r, m, "parlons", **lang) == (0, ["3", "2", "1"])
+                    and rc == 0 and out.startswith("(left out of the search, no topic: les; searched: parl)")
+                    and hit_lines(r, m, "the", "images", **lang) == (0, ["4"]))
+        check("OWNER_ASKED_STOP, _SUFFIXES and _ENDINGS add another language to the English lists", another_language)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print("%d of %d OK (%s)" % (sum(results), len(results), SCRIPT))

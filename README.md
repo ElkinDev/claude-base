@@ -39,6 +39,8 @@ claude/                     -> installs into ~/.claude
                             that IDLE_FLOOR raises; wired by default, acts only when
                             CLAUDE_ROLE is orchestrator, off by unsetting that role or
                             setting IDLE_FLOOR_FLOOR to 0),
+                            the log of the subagents in flight (inflight.py, a Stop hook that
+                            also refuses a turn end while one of them only waits),
                             session audit, compaction checkpoint + summary persistence + recovery,
                             the wake-turn, long-run and two-round notices, the subagent
                             background and wait guards, and the Monitor notice

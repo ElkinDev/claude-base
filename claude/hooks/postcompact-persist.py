@@ -60,7 +60,8 @@ def main():
         data = {}
     transcript_path = str(data.get("transcript_path") or "")
     agent_id = str(data.get("agent_id") or "")
-    is_subagent = bool(agent_id or data.get("agent_type") or "/subagents/" in transcript_path.replace("\\", "/"))
+    # agent_type alone is a main session started with --agent, as in precompact-checkpoint.py
+    is_subagent = bool(agent_id or "/subagents/" in transcript_path.replace("\\", "/"))
     if is_subagent and os.environ.get("CLAUDE_CHECKPOINT_SUBAGENTS") != "1":
         return 0
     summary = str(data.get("compact_summary") or "")

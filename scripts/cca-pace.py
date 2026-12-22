@@ -11,12 +11,14 @@ meter is the five_hour line. The pace is the week wall times the share of the we
 seven_day reset time minus seven days). Verdicts, and exit codes:
 - launch (0): both meters are under their walls.
 - behind (0): as launch, and the week is --behind points or more under pace, so the next unit of work goes here.
-- wall (3): a meter is at or above its wall; no lane launches on the account, and a running one checkpoints and stops.
+- wall (3): a meter is at or above its wall, or a closing is in force (below); no lane launches on the account, and a
+  running one checkpoints and stops.
 - unreadable (2): the probe failed, printed no five_hour and seven_day lines, or named another account than --account
   (a 401 means the stored token expired; opening a session on that profile once refreshes it). A bad argument exits 2.
 
     python cca-pace.py [--profile DIR] [--account NAME] [--week-wall 80] [--hours-wall 70] [--behind 5]
-                       [--label NAME] [--row] [--probe-output FILE] [--now YYYY-MM-DDTHH:MM]
+                       [--label NAME] [--row] [--open-file FILE] [--closed-file FILE]
+                       [--probe-output FILE] [--now YYYY-MM-DDTHH:MM]
 
 --profile is the account's profile folder, passed to the probe as CLAUDE_CONFIG_DIR (default: the current
 CLAUDE_CONFIG_DIR, else ~/.claude). --account, when given, must equal the probe's `account:` line, so a wrong profile
@@ -30,6 +32,13 @@ hours parenthesis says the walls are open and until when. The file starts with t
 rest is the reason; UTF-8 with or without a BOM, or UTF-16. It expires by its own moment, and a missing file or one
 whose moment cannot be read opens nothing. The pace figure keeps its formula (the week wall given); --now also fixes
 the clock the opening is read against.
+
+Closing. --closed-file is the mirror of --open-file, for an account the owner wants left alone for a while: a file of
+the same format, which expires the same way, and a missing one or one whose moment cannot be read closes nothing.
+While it names a local moment still ahead the verdict is wall (exit 3) whatever the meters read, and the hours
+parenthesis says the account is closed and until when. That holds when the meters cannot be read too: the line is then
+"<label> <local time>: closed until <moment> (meters unreadable: <why>) -> wall". A closing wins over an opening, so
+the walls print at their given figures.
 """
 import argparse
 import datetime
@@ -88,9 +97,9 @@ def probe_text(path, profile):
     return (done.stdout or "") + (done.stderr or ""), done.returncode
 
 
-def walls_open(path, now):
-    """The local moment an opening ends (a naive datetime) while it is still ahead of now, else None. No path, a
-    missing, expired or unreadable file opens nothing."""
+def moment_ahead(path, now):
+    """The local moment (a naive datetime) an opening or closing file names while it is still ahead of now, else None:
+    no path, a missing file, an expired one or one whose moment cannot be read gives None."""
     if not path:
         return None
     try:
@@ -114,6 +123,7 @@ def main(argv):
     ap.add_argument("--label", default=None, help="the word the line starts with (default: the profile folder name)")
     ap.add_argument("--row", action="store_true", help="prefix the line with the account name for a ledger")
     ap.add_argument("--open-file", default=None, help="the owner's opening: walls read 100 until its moment")
+    ap.add_argument("--closed-file", default=None, help="the owner's closing: the verdict is wall until its moment")
     ap.add_argument("--probe-output")
     ap.add_argument("--now")
     a = ap.parse_args(argv)
@@ -126,6 +136,18 @@ def main(argv):
         print("cca-pace: bad --now: %s" % e, file=sys.stderr)
         return 2
     stamp = now.strftime("%Y-%m-%d %H:%M")
+    closed = moment_ahead(a.closed_file, now)
+
+    def unreadable(why, detail, account):
+        """Print the line of a run with no meters and return its exit code: a wall while a closing is in force."""
+        if closed:
+            line = "%s %s: closed until %s (meters unreadable: %s) -> wall" % (
+                label, stamp, closed.strftime("%Y-%m-%d %H:%M"), why)
+            print("%s %s" % (a.account or account or "-", line) if a.row else line)
+            return 3
+        print("%s %s: unreadable%s" % (label, stamp, detail))
+        return 2
+
     text, code = probe_text(a.probe_output, profile)
     meters = {m.group(1): (float(m.group(2)), m.group(3)) for m in METER_RE.finditer(text)}
     named = ACCOUNT_RE.search(text)
@@ -134,8 +156,7 @@ def main(argv):
         first = (text.strip().splitlines() or ["empty output"])[0][:160]
         why = "account %s, not %s" % (account, a.account) if code == 0 and set(meters) == {
             "five_hour", "seven_day"} else "probe exit %s" % code
-        print("%s %s: unreadable (%s): %s" % (label, stamp, why, first))
-        return 2
+        return unreadable(why, " (%s): %s" % (why, first), account)
     seven_day, week_reset = meters["seven_day"]
     weekly_all = WEEKLY_ALL_RE.search(text)
     week = float(weekly_all.group(1)) if weekly_all else seven_day
@@ -145,21 +166,22 @@ def main(argv):
     try:
         reset = datetime.datetime.fromisoformat(week_reset).astimezone()
     except ValueError:
-        print("%s %s: unreadable: reset time %r" % (label, stamp, week_reset))
-        return 2
+        why = "reset time %r" % week_reset
+        return unreadable(why, ": " + why, account)
     start = reset - datetime.timedelta(days=7)
     share = min(1.0, max(0.0, (now - start).total_seconds() / (7 * 86400)))
     pace = a.week_wall * share
     gap = week - pace
-    until = walls_open(a.open_file, now)
+    until = None if closed else moment_ahead(a.open_file, now)  # a closing wins over an opening
     week_wall, hours_wall = (OPEN_WALL, OPEN_WALL) if until else (a.week_wall, a.hours_wall)
-    if week >= week_wall or hours >= hours_wall:
+    if closed or week >= week_wall or hours >= hours_wall:
         verdict, rc = "wall", 3
     elif gap <= -a.behind:
         verdict, rc = "behind", 0
     else:
         verdict, rc = "launch", 0
-    note = ", walls open until %s" % until.strftime("%Y-%m-%d %H:%M") if until else ""
+    note = "".join(", %s until %s" % (what, moment.strftime("%Y-%m-%d %H:%M"))
+                   for what, moment in (("closed", closed), ("walls open", until)) if moment)
     line = "%s %s: week %.0f%%%s (pace %.0f%%, wall %g, gap %+.0f), hours %.0f%% (wall %g%s) -> %s" % (
         label, stamp, week, source, pace, week_wall, gap, hours, hours_wall, note, verdict)
     print(("%s %s" % (account or "-", line)) if a.row else line)

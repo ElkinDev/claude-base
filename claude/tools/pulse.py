@@ -31,15 +31,24 @@ cut at each `] start,` line. For each warning text: its streak (consecutive runs
 recurrence (runs of the last 14 that carry it). STANDING is a streak of 3 or more; RECURRING is 3 or more of the last
 14 with a streak under 3 (the section 1B reading of the draft).
 
+Backups are off until PULSE_BACKUPS names them, a list of <label>=<glob> entries split on the path separator (";" on
+Windows, ":" elsewhere), each glob under the root or absolute. A backup task that stops leaves no error anywhere, so
+the pulse reads the copies themselves: one line "DUE backup <label>: ..." when the newest file that matches is older
+than PULSE_BACKUP_DAYS days (default 2), when none matches, or when the folder cannot be read. Name the glob so that
+it matches only what the task writes: a copy made by hand hides a dead task. These lines come after the register's
+problem lines and before the mechanisms, do not change the exit code, and with --if-set they print even on a machine
+with no register.
+
 Every item carries a key, so a decision row can cite it and a grep can join the two files: pulse:<id> for a
-mechanism, pulse:w-<8 hex> for a warning (sha1 of its text), pulse:register-<8 hex> for a malformed register line
+mechanism, pulse:backup-<label> for a backup, pulse:w-<8 hex> for a warning (sha1 of its text), pulse:register-<8 hex> for a malformed register line
 (sha1 of the line), pulse:<id> for a line whose fields parse and whose review date does not, pulse:register-missing
 and pulse:log-missing. The "... N more" line of --max carries none. Exit 0 when every input was read; 1 when an input is
 missing or a register line is malformed (the block still prints and names it); 2 on a usage error.
 
 Environment: PULSE_ROOT, the evidence root the globs are read under (default ~/.claude); PULSE_REGISTER (default
 <root>/pulse.md); PULSE_LOG (default nightly.log in CLAUDE_LEDGER_DIR, the folder the kit's ledger-nightly.ps1 writes
-to when set, else <root>/ledger/nightly.log). The ledger task passes its own log as PULSE_LOG.
+to when set, else <root>/ledger/nightly.log); PULSE_BACKUPS and PULSE_BACKUP_DAYS, above. The ledger task passes its
+own log as PULSE_LOG.
 """
 import argparse
 import datetime as dt
@@ -55,6 +64,7 @@ REGISTER = os.environ.get("PULSE_REGISTER") or os.path.join(ROOT, "pulse.md")
 LOG = os.environ.get("PULSE_LOG") or (os.path.join(os.environ["CLAUDE_LEDGER_DIR"], "nightly.log")
                                       if os.environ.get("CLAUDE_LEDGER_DIR") else os.path.join(ROOT, "ledger", "nightly.log"))
 SELF = os.path.abspath(__file__).replace("\\", "/")
+BACKUP_DAYS = 2.0
 FIELDS = 8
 RECENT = 14
 START = re.compile(r"\] start,")
@@ -172,6 +182,54 @@ def warnings():
     return [x[2] for x in items], standing, recurring, len(seen), runs
 
 
+def backups(now):
+    """The DUE lines of the PULSE_BACKUPS copies: too old, absent or unreadable. Nothing when the list is empty."""
+    entries = [x.strip() for x in (os.environ.get("PULSE_BACKUPS") or "").split(os.pathsep) if x.strip()]
+    if not entries:
+        return []
+    out, days, raw = [], BACKUP_DAYS, (os.environ.get("PULSE_BACKUP_DAYS") or "").strip()
+    if raw:
+        try:
+            value = float(raw)
+            if not 0 <= value < float("inf"):  # nan and inf would switch the check off in silence
+                raise ValueError(raw)
+            days = value
+        except ValueError:
+            out.append("DUE backup limit: PULSE_BACKUP_DAYS is %r, not a number of days; %g used [pulse:backup-limit]"
+                       % (raw, days))
+    for entry in entries:
+        label, _, spec = (x.strip() for x in entry.partition("="))
+        key = "pulse:backup-" + (re.sub(r"[^a-z0-9]+", "-", (label or entry).lower()).strip("-") or "entry")
+        if not label or not spec:
+            out.append("DUE backup %s: not a <label>=<glob> entry of PULSE_BACKUPS [%s]" % (entry, key))
+            continue
+        path = (spec if os.path.isabs(spec) else os.path.join(ROOT, spec)).replace("\\", "/")
+        copies = []
+        for name in glob.glob(path, recursive=True):
+            try:
+                if os.path.isfile(name):
+                    copies.append((os.path.getmtime(name), os.path.basename(name)))
+            except OSError:
+                continue  # gone between the glob and the stat
+        if copies:
+            when, name = max(copies)
+            age = (now - when) / 86400.0
+            if age > days:
+                out.append("DUE backup %s: the newest copy, %s, is from %s, %d days old (limit %g) [%s]" % (
+                    label, name, dt.datetime.fromtimestamp(when).strftime("%Y-%m-%d %H:%M"), int(age), days, key))
+            continue
+        folder = os.path.dirname(path)
+        # The "?" of the \\?\ prefix reads as magic on every parent, up to the one that is its own parent
+        while glob.has_magic(folder) and os.path.dirname(folder) != folder:
+            folder = os.path.dirname(folder)
+        try:  # glob is silent on a folder it cannot list, and an unplugged disk is not an empty one
+            os.listdir(folder)
+            out.append("DUE backup %s: no file matches %s [%s]" % (label, path, key))
+        except OSError as e:
+            out.append("DUE backup %s: the folder %s cannot be read (%s) [%s]" % (label, folder, type(e).__name__, key))
+    return out
+
+
 def main(argv):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--max", type=int, default=0, help="cut the block to this many lines (0: no cut)")
@@ -188,12 +246,15 @@ def main(argv):
         return 2
     # The installer puts this script in ~/.claude/tools on every machine; one that never wrote a register must not
     # see a register-missing line at every session start (review kit-twins-0924a r1 finding 1)
-    if a.if_set and not os.path.isfile(REGISTER):
-        return 0
+    unset = a.if_set and not os.path.isfile(REGISTER)
     # ASCII only, anything else as a backslash escape: no code page kills the block, and the ledger step's reader
     # (Get-Content with the ANSI default) cannot garble what it logs (review plsl r1 finding 2)
     sys.stdout.reconfigure(encoding="ascii", errors="backslashreplace")
     now = time.time()
+    copies = backups(now)
+    if unset:
+        sys.stdout.write("".join(line + "\n" for line in copies))
+        return 0
     since = now - a.hours * 3600
     today = dt.date.fromtimestamp(now)
     mitems, counts, problems = mechanisms(since, today)
@@ -214,7 +275,7 @@ def main(argv):
                           for k in ("ALIVE", "SILENT", "IDLE", "DARK", "NOMATCH", "DUE")),
                 a.hours, dt.datetime.fromtimestamp(since).strftime("%Y-%m-%d %H:%M"), standing + recurring, standing,
                 recurring, texts, runs))
-    body = problems + [x[1] for x in mitems] + witems
+    body = problems + copies + [x[1] for x in mitems] + witems
     if a.max and len(body) > a.max - 1:
         keep = max(a.max - 2, 0)
         body = body[:keep] + ["... %d more: python %s" % (len(body) - keep, SELF)]

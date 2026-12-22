@@ -128,7 +128,7 @@ EXPECTED_LEAKS = (
      "(record.py:189,195-199). It rests on a fixture: a record.json in an ancestor the two projects share, here the "
      "first board's, so the row lands in its register; a record.json in P itself would win the walk"),
     ("Stop inflight.py", EVERY, LACKS, ("home/.claude/hooks/inflight.log",),
-     "CLAUDE_INFLIGHT_LOG: the log of every session sits beside the hook (inflight.py:25-27,37,41)"),
+     "CLAUDE_INFLIGHT_LOG: the log of every session sits beside the hook (inflight.py, LOG)"),
     ("Stop idle-floor.py", ("P orchestrator, block",), LACKS, ("home/.claude/hooks/idle-floor.log",),
      "IDLE_FLOOR_LOG: every Stop of the orchestrator is a line of idle-floor.log beside the hook (idle-floor.py, LOG)"),
     ("PreToolUse[AskUserQuestion] ask-inline.py", EVERY, LACKS, ("home/.claude/hooks/ask-inline.log",),
@@ -219,7 +219,7 @@ EXPECTED_LEAKS = (
      "config names the first project, which has no linked worktree to sweep"),
     # S: a store under the home that is keyed on the session, on its project or on the repository, shared by design
     ("Stop inflight.py", EVERY, STORE, ("home/.claude/hooks/inflight-state/*.json",),
-     "the state of the session, one file per session id (inflight.py:7,95, as review round 2 cites them)"),
+     "the state of the session, one file per session id (inflight.py, STATE_DIR)"),
     ("Stop idle-floor.py", P_BARE, NO_PANE_BLOCK, ("home/.claude/hooks/idle-floor.log",),
      "no block in the environment: the log of the orchestrator's Stops sits beside the hook (idle-floor.py, LOG)"),
     ("Stop idle-floor.py", ("P orchestrator, block", "P orchestrator, no block"), STORE,

@@ -112,28 +112,31 @@ OPEN_UNTIL = "2026-10-14 04:00"  # after NOW in any zone, so the opening is in f
 OPEN_TEXT = OPEN_UNTIL + "\nthe owner lets this account run to its limit tonight\n"
 
 
-class OpeningTest(unittest.TestCase):
-    """--open-file: while the file names a moment still ahead, both walls read 100 (module docstring, Opening)."""
+class OpeningCase(unittest.TestCase):
+    """The opening and closing files in a temp folder, and a run that names only the ones a case asks for."""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="cca pace open ")
         self.opening = os.path.join(self.tmp, "open.txt")
+        self.closing = os.path.join(self.tmp, "closed.txt")
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def put(self, raw):
-        with open(self.opening, "wb") as h:
+    def put(self, raw, path=None):
+        with open(path or self.opening, "wb") as h:
             h.write(raw if isinstance(raw, bytes) else raw.encode("utf-8"))
 
-    def read(self, hours, week, opening=True):
+    def run_text(self, text, *args):
         path = os.path.join(self.tmp, "probe.txt")
         with open(path, "w", encoding="utf-8") as h:
-            h.write(probe(week=week, seven_day=week, hours=hours))
-        argv = [sys.executable, SCRIPT, "--probe-output", path, "--now", NOW]
-        if opening:
-            argv += ["--open-file", self.opening]
-        return subprocess.run(argv, capture_output=True, text=True, timeout=60)
+            h.write(text)
+        return subprocess.run([sys.executable, SCRIPT, "--probe-output", path, "--now", NOW] + list(args),
+                              capture_output=True, text=True, timeout=60)
+
+    def read(self, hours, week, opening=True, closing=False):
+        args = (["--open-file", self.opening] if opening else []) + (["--closed-file", self.closing] if closing else [])
+        return self.run_text(probe(week=week, seven_day=week, hours=hours), *args)
 
     def assertOpensNothing(self, why):
         done = self.read(85, 90)
@@ -141,6 +144,10 @@ class OpeningTest(unittest.TestCase):
         self.assertTrue(done.stdout.rstrip().endswith("-> wall"), (why, done.stdout))
         self.assertIn("wall 80", done.stdout, why)
         self.assertNotIn("open", done.stdout, why)
+
+
+class OpeningTest(OpeningCase):
+    """--open-file: while the file names a moment still ahead, both walls read 100 (module docstring, Opening)."""
 
     def test_hours_85_and_week_90_with_an_opening_ahead_are_not_a_wall(self):
         self.put(OPEN_TEXT)
@@ -201,6 +208,80 @@ class OpeningTest(unittest.TestCase):
         for raw in cases:
             self.put(raw)
             self.assertOpensNothing(raw)
+
+
+CLOSED_UNTIL = "2026-11-20 00:00"  # after NOW in any zone, so the closing is in force
+CLOSED_TEXT = CLOSED_UNTIL + " no lane on this account until then\n"
+CLOSED_NOTE = "closed until " + CLOSED_UNTIL
+
+
+class CcaClosedTest(OpeningCase):
+    """--closed-file: while the file names a moment still ahead, the verdict is wall whatever the meters read (module
+    docstring, Closing)."""
+
+    def put_closed(self, raw):
+        self.put(raw, self.closing)
+
+    def test_a_closed_moment_ahead_is_a_wall_with_its_note_whatever_the_meters_read(self):
+        self.put_closed(CLOSED_TEXT)
+        for hours, week in ((5, 5), (10, 20), (85, 90), (100, 100)):
+            done = self.read(hours, week, opening=False, closing=True)
+            self.assertEqual(3, done.returncode, (hours, week, done.stdout, done.stderr))
+            self.assertIn("wall 80, gap", done.stdout)
+            self.assertTrue(done.stdout.endswith("hours %d%% (wall 70, %s) -> wall\n" % (hours, CLOSED_NOTE)), done.stdout)
+
+    def test_a_closed_moment_in_the_past_closes_nothing(self):
+        none = self.read(5, 5, opening=False)
+        self.assertEqual(0, none.returncode, none.stdout)
+        self.assertEqual(3, self.closed_now().returncode)  # control: the same file is in force before its moment
+        here = datetime.datetime.fromisoformat(NOW).astimezone().replace(tzinfo=None)
+        for moment in ((here - datetime.timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M"),
+                       here.strftime("%Y-%m-%d %H:%M"), "2026-09-29 04:00"):
+            self.put_closed(moment + " an old closing\n")
+            gone = self.read(5, 5, opening=False, closing=True)
+            self.assertEqual((none.returncode, none.stdout, none.stderr), (gone.returncode, gone.stdout, gone.stderr),
+                             moment)
+
+    def closed_now(self):
+        self.put_closed(CLOSED_TEXT)
+        return self.read(5, 5, opening=False, closing=True)
+
+    def test_an_unreadable_or_missing_closed_file_closes_nothing(self):
+        missing = self.read(5, 5, opening=False, closing=True)
+        self.assertEqual(0, missing.returncode, (missing.stdout, missing.stderr))
+        self.assertEqual(3, self.closed_now().returncode)  # control: a readable closing closes
+        for raw in (b"not a date at all\n", b"", b"2026-11-20\nno time\n", b"2026-11-20 25:99 bad\n",
+                    b"\xff\xfe\x00", b"\x80\x81\x82\xfe", b"2026-11-20 0:00 one digit\n", b"20261120 00:00\n"):
+            self.put_closed(raw)
+            done = self.read(5, 5, opening=False, closing=True)
+            self.assertEqual(0, done.returncode, (raw, done.stdout, done.stderr))
+            self.assertNotIn("closed", done.stdout, raw)
+
+    def test_closed_beats_open_and_the_encodings_close_too(self):
+        self.put(OPEN_TEXT)
+        self.assertEqual(0, self.read(85, 90).returncode)  # control: the opening alone lifts the walls
+        for raw in (CLOSED_TEXT, b"\xef\xbb\xbf" + CLOSED_TEXT.encode("utf-8"),
+                    CLOSED_TEXT.replace("\n", "\r\n").encode("utf-16"), CLOSED_UNTIL.replace(" ", "T") + "\nreason"):
+            self.put_closed(raw)
+            done = self.read(60, 60, closing=True)
+            self.assertEqual(3, done.returncode, (raw, done.stdout, done.stderr))
+            self.assertRegex(done.stdout, r"wall 80, gap \+14\), hours 60% \(wall 70, closed until 2026-11-20 00:00\) "
+                                          r"-> wall\n$", raw)
+
+    def test_a_closing_still_walls_when_the_meters_are_unreadable(self):
+        bad_reset = probe(week=5.0).replace("2026-10-03T12:00:00+00:00", "soon")
+        cases = (("probe failed\n", (), "- pace"), (bad_reset, (), "acct-a pace"),
+                 (probe(week=5.0, account="acct-b"), ("--account", "acct-a"), "acct-a pace"))
+        for text, extra, head in cases:
+            args = ("--label", "pace", "--row") + extra
+            again = self.run_text(text, *args)
+            self.assertEqual(2, again.returncode, (text, again.stdout, again.stderr))  # control: no closing, unreadable
+            self.put_closed(CLOSED_TEXT)
+            done = self.run_text(text, "--closed-file", self.closing, *args)
+            self.assertEqual(3, done.returncode, (text, done.stdout, done.stderr))
+            self.assertTrue(done.stdout.startswith(head + " 2026-"), done.stdout)
+            self.assertIn(": %s (meters unreadable: " % CLOSED_NOTE, done.stdout)
+            self.assertTrue(done.stdout.endswith(") -> wall\n"), done.stdout)
 
 
 if __name__ == "__main__":

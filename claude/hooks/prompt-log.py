@@ -13,12 +13,22 @@ does. --recover prints the block, capped, since there its stdout is the point. I
 every SessionStart source, not only compact, so a resumed, cleared or forked session gets the
 same block back; it prints nothing for an agent, whose brief is all it reads.
 
+Scripts and other sessions send text into the pane too, and it is logged as a prompt, so --recover cuts
+it before it counts the last KEEP entries: a tagged message by its tags, an untagged one, whose marker
+opens the entry or follows a tag, from there to the end of the entry, each leaving a short label, and an
+entry with nothing typed left is not printed.
+Nothing marks where an untagged message ends, so words typed after one in the same entry go with it; the
+block ends with the number of entries left out, and the file keeps every entry whole. The untagged marker
+is "[automated ...]"; CLAUDE_PROMPT_LOG_MARKERS adds more, a semicolon list of the words a message starts
+with (nightly: ;build-bot:).
+
 Never blocks a prompt: every failure exits 0 in silence. Slash commands, the harness tags
 (task notifications, system reminders, local command output) and a subagent's prompt are not
 what the owner typed, so they are skipped.
 """
 import json
 import os
+import re
 import sys
 from datetime import datetime
 
@@ -108,6 +118,12 @@ def trim(path):
 
 
 SEATS = ("orchestrator", "analyst")
+TAGGED_RE = re.compile(r"<(cross-session-message|task-notification|pasted_content)\b([^>]*)>(.*?)(?:</\1[^>]*>|$)")
+# A message from a seat is the owner's word relayed, so it stays (HEADER says so too).
+RELAY_RE = re.compile(r'\bfrom-name="(?:%s)\b' % "|".join(SEATS))
+AUTOMATED = r"\[automated [^\]]*\]"
+LABEL_CHARS = 60
+LEFT_OUT = "[entries left out, only script or session messages: %d; words typed after an untagged one are in the file]"
 MINUTES_IN_DAY = 24 * 60
 CLOSING_WINDOW = 45
 # The round does not shut at the hour, because a session still typing past it is what the line
@@ -144,7 +160,7 @@ def closing_notice(data):
     CLAUDE_TEST_NOW replaces the clock, so the cases around the edge of the window are exact
     rather than a suite that has to be run at nine in the evening.
     """
-    if data.get("agent_id") or data.get("agent_type"):
+    if data.get("agent_id"):  # agent_type alone is a session started with --agent, which can hold a chair
         return ""
     if not entry_text(data.get("prompt")):
         return ""
@@ -184,10 +200,57 @@ def append(data):
     return 0
 
 
+def untagged_marker():
+    """The pattern an untagged script message starts with: the fixed marker plus the configured ones."""
+    extra = [m.strip() for m in (os.environ.get("CLAUDE_PROMPT_LOG_MARKERS") or "").split(";") if m.strip()]
+    return re.compile("|".join([AUTOMATED] + [re.escape(m) for m in extra]))
+
+
+def pieces(text, marker):
+    """The text as (typed, piece) pairs, in order: False for a message a script or another session sent."""
+    out, at = [], 0
+
+    def untagged(piece):
+        # A piece starts the entry or follows a tag, and only there does a marker open a message: inside typed
+        # words it is the person quoting it.
+        out.append((not marker.match(piece.lstrip()), piece))
+
+    for match in TAGGED_RE.finditer(text):
+        untagged(text[at:match.start()])
+        tag, attributes, inner = match.groups()
+        if tag == "pasted_content":
+            sent = bool(marker.match(inner.strip()))
+        else:
+            sent = not (tag == "cross-session-message" and RELAY_RE.search(attributes))
+        out.append((not sent, inner if sent else match.group(0)))
+        at = match.end()
+        if sent and not match.group(0).endswith(">"):
+            break
+    untagged(text[at:])
+    return out
+
+
+def typed_entry(line, marker):
+    """The entry with each sent message cut to a label, or "" when nothing typed is left in it."""
+    match = re.match(r"(- \S+ \S+ )(.*)$", line)
+    if not match:
+        return line
+    parts = [(typed, piece.strip()) for typed, piece in pieces(match.group(2), marker) if piece.strip()]
+    if not any(typed and re.search(r"\w", piece) for typed, piece in parts):
+        return ""
+    shown = []
+    for typed, piece in parts:
+        if not typed:
+            piece = re.sub("^" + AUTOMATED + r"\s*", "", piece)
+            piece = "[message cut: %s]" % (piece[:LABEL_CHARS].rstrip() + ("..." if len(piece) > LABEL_CHARS else ""))
+        shown.append(piece)
+    return match.group(1) + " ".join(shown)
+
+
 def recover(data):
     # An agent never gets the session's typed prompts at its own start: its brief is all it
-    # reads, and append() refuses agents the same way.
-    if data.get("agent_id") or data.get("agent_type"):
+    # reads, and append() refuses agents the same way. agent_type alone is a session started with --agent.
+    if data.get("agent_id"):
         return 0
     path = log_path(data)
     if not path:
@@ -207,12 +270,22 @@ def recover(data):
     if not entries:
         write(f"No prompt log for this session at {path}.")
         return 0
-    entries = entries[-KEEP:]
-    head = HEADER + path + ":"
+    marker = untagged_marker()
+    kept, left_out = [], 0
+    for line in reversed(entries):
+        shown = typed_entry(line, marker)
+        if not shown:
+            left_out += 1
+            continue
+        kept.insert(0, shown)
+        if len(kept) == KEEP:
+            break
+    head = [HEADER + path + ":"]
+    foot = [LEFT_OUT % left_out] if left_out else []
     # Whole entries only: the oldest goes first, and nothing is printed cut in half.
-    while entries and len("\n".join([head] + entries)) > BLOCK_CAP:
-        entries.pop(0)
-    write("\n".join([head] + entries) if entries else head)
+    while kept and len("\n".join(head + kept + foot)) > BLOCK_CAP:
+        kept.pop(0)
+    write("\n".join(head + kept + foot))
     return 0
 
 

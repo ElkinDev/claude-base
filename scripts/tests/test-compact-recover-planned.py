@@ -1,8 +1,11 @@
-"""Pins for the planned ledger block of claude/hooks/compact-recover.py and the session start's room split: the
+"""Pins for the two seat module blocks of claude/hooks/compact-recover.py, the planned ledger and the owner verdicts,
+and the session start's room split. The planned ledger: the
 planned seat gets the ledger module's block after the open asks and before the pulse (PLANNED_ROOM at a session start,
 PLANNED_COMPACT_ROOM with compact=True after a compaction), a subagent, another seat or a folder off the board gets
 none; no module at the default path prints nothing, a configured module that is missing or raises prints one line;
 the rulings take the room the seat block, the asks and the planned block leave under CAP, less the pulse's minimum.
+The owner verdicts: the same rules, after a compaction only, right after the seat block, at half the rulings' cap and
+taken off the rulings.
 
     python test-compact-recover-planned.py
     COMPACT_RECOVER_PY=<p> python test-compact-recover-planned.py    # against a staged copy
@@ -29,6 +32,14 @@ LEDGER_STUB = (
     "    n = int(os.environ.get('PLANNED_LEN') or 0)\n"
     "    head = 'Planned ledger (stub) room=%d compact=%s' % (room, compact)\n"
     "    return head + '\\n' + 'x' * (n - len(head) - 1) if n else head + '\\n#3 a dated row | 11-25 | armed | post'\n"
+)
+VERDICTS_HEAD = "Owner verdicts (stub)"
+VERDICTS_STUB = (
+    "import os\n"
+    "def session_block(room):\n"
+    "    n = int(os.environ.get('VERDICTS_LEN') or 0)\n"
+    "    head = 'Owner verdicts (stub) room=%d' % room\n"
+    "    return head + '\\n' + 'v' * (n - len(head) - 1) if n else head + '\\nlogo: keep the round one'\n"
 )
 EMPTY_STUB = "def session_block(room, compact=False):\n    return ''\n"
 TRACES = ("Pulse (python ", "[pulse cut to fit", "[pulse dropped for room")
@@ -59,9 +70,13 @@ def order(out, *marks):
     return all(a >= 0 for a in at) and at == sorted(at)
 
 
-def ledger_part(out):
-    i = out.find(STUB_HEAD)
+def part(out, head):
+    i = out.find(head)
     return out[i:].split("\n\n", 1)[0] if i >= 0 else ""
+
+
+def ledger_part(out):
+    return part(out, STUB_HEAD)
 
 
 def main():
@@ -93,14 +108,16 @@ def main():
         open(rows200, "w", encoding="utf-8").write("".join(ruling(i, 200) for i in range(40)))
         ledger = stub(tmp, "ledger", LEDGER_STUB)
         empty = stub(tmp, "empty", EMPTY_STUB)
+        verdicts = stub(tmp, "verdicts", VERDICTS_STUB)
         pulse = stub(tmp, "pulse", "print('p')\nprint('ITEM 1 [pulse:w-00000001]')\n")
         base = dict(os.environ, CLAUDE_DECISIONS_GLOB=os.path.join(tmp, "drafts", "owner-decisions-*.md"),
                     CLAUDE_RULINGS_FILE=reg, CLAUDE_CHECKPOINT_DIR=os.path.join(tmp, "checkpoints"),
                     CLAUDE_ROLE="analyst", CLAUDE_BOARD_ROOT=tmp, CLAUDE_BRIEFS_DIR=os.path.join(tmp, "briefs"),
                     CLAUDE_LANE_STATE_SCRIPT=os.path.join(tmp, "no-lane-state.py"),
                     CLAUDE_LANE_STATE_SHEET=os.path.join(tmp, "law.md"), PYTHONIOENCODING="utf-8",
-                    CLAUDE_PULSE_PY=pulse, CLAUDE_PLANNED_PY=ledger)
-        for name in ("CLAUDE_LANDINGS_FILE", "CLAUDE_BOARD_PREFIXES", "PLANNED_LEN"):
+                    CLAUDE_PULSE_PY=pulse, CLAUDE_PLANNED_PY=ledger, CLAUDE_VERDICTS_PY=empty)
+        for name in ("CLAUDE_LANDINGS_FILE", "CLAUDE_BOARD_PREFIXES", "PLANNED_LEN", "VERDICTS_LEN",
+                     "CLAUDE_PROJECT_DIR"):
             base.pop(name, None)
         full = dict(base, CLAUDE_DECISIONS_GLOB=os.path.join(tmp, "full", "owner-decisions-*.md"))
         start = {"session_id": "pin00000-0000", "cwd": tmp, "source": "startup"}
@@ -171,9 +188,9 @@ def main():
 
         def overrunning_module():
             out = run(["--rulings"], start, dict(full, CLAUDE_RULINGS_FILE=big, PLANNED_LEN="5000"))[1]
-            part = ledger_part(out)
-            return (len(out) <= CAP and "[recovery output capped]" not in out and len(part) == 2800
-                    and part.endswith("\n[planned ledger cut, open the ledger]") and ruling(39, 380).rstrip() in out)
+            block = ledger_part(out)
+            return (len(out) <= CAP and "[recovery output capped]" not in out and len(block) == 2800
+                    and block.endswith("\n[planned ledger cut, open the ledger]") and ruling(39, 380).rstrip() in out)
         check("a module that overruns its room is cut to 2800 with its marker and leaves the rulings their room",
               overrunning_module)
 
@@ -194,6 +211,57 @@ def main():
                     and any(t in out for t in TRACES) and ruling(39, 200).rstrip() in out)
         check("a ledger and rulings that fill the room still leave the pulse its minimum at the session start",
               pulse_keeps_its_minimum)
+
+        spoken = dict(base, CLAUDE_VERDICTS_PY=verdicts)
+
+        def verdicts_after_a_compaction():
+            rc, out = run([], compact, spoken)
+            return (rc == 0 and VERDICTS_HEAD + " room=3600\nlogo: keep the round one" in out
+                    and order(out, "Seat: analyst", VERDICTS_HEAD, "[compaction recovery", "Open owner asks",
+                              "Rulings (last") and VERDICTS_HEAD not in run(["--rulings"], start, spoken)[1])
+        check("compaction: the owner verdicts at room 3600 right after the seat block; a session start prints none",
+              verdicts_after_a_compaction)
+
+        def verdicts_for_the_seat_alone():
+            outs = [run([], agent, spoken)[1], run([], compact, dict(spoken, CLAUDE_ROLE="orchestrator"))[1],
+                    run([], compact, dict(spoken, CLAUDE_BOARD_ROOT=os.path.join(tmp, "board")))[1]]
+            return all(o.strip() and "Owner verdicts" not in o for o in outs)
+        check("an agent, another seat and a folder off the board get no owner verdicts", verdicts_for_the_seat_alone)
+
+        def verdicts_default_path():
+            home = os.path.join(tmp, "home-verdicts")
+            os.makedirs(home)
+            env = dict(spoken, USERPROFILE=home, HOME=home)
+            env.pop("CLAUDE_VERDICTS_PY")
+            none = run([], compact, env)[1]
+            stub(os.path.join(home, ".claude", "tools"), "owner-verdicts", VERDICTS_STUB)
+            return ("Owner verdicts" not in none and "Rulings (last" in none
+                    and VERDICTS_HEAD + " room=3600" in run([], compact, env)[1])
+        check("no verdicts module at the default path prints nothing; a module there is read", verdicts_default_path)
+
+        def verdicts_faults_are_loud():
+            cases = {"FileNotFoundError": os.path.join(tmp, "gone-verdicts.py"),
+                     "RuntimeError": stub(tmp, "vraises", "def session_block(room):\n    raise RuntimeError('x')\n"),
+                     "SystemExit": stub(tmp, "vexits", "import sys\nsys.exit(3)\n")}
+            outs = {k: run([], compact, dict(base, CLAUDE_VERDICTS_PY=p))[1] for k, p in cases.items()}
+            return all("Owner verdicts: the block failed (%s), run python %s" % (k, cases[k]) in o
+                       and "Rulings (last" in o for k, o in outs.items())
+        check("a configured verdicts module that is missing, raises or exits prints one failed line, the rulings stay",
+              verdicts_faults_are_loud)
+
+        def verdicts_share_the_rulings_room():
+            env = dict(spoken, CLAUDE_RULINGS_FILE=rows200)
+            alone = part(run([], compact, dict(env, CLAUDE_VERDICTS_PY=empty))[1], "Rulings (last")
+            sizes = []
+            for asked in ("3600", "5000"):
+                out = run([], compact, dict(env, VERDICTS_LEN=asked))[1]
+                said, rules = part(out, VERDICTS_HEAD), part(out, "Rulings (last")
+                sizes.append(len(said) == 3600 and len(said) + 2 + len(rules) <= 7200
+                             and ruling(39, 200).rstrip() in rules
+                             and said.endswith("\n[owner verdicts cut, open the register]") == (asked == "5000"))
+            return len(alone) > 5000 and all(sizes)
+        check("the verdicts come off the rulings' cap: together at most 7200, the newest ruling whole, an overrun cut "
+              "with its marker", verdicts_share_the_rulings_room)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print("%d of %d OK" % (sum(results), len(results)))

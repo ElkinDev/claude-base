@@ -35,6 +35,7 @@ BOARD_VARS = (
     "CLAUDE_BRIEFS_DIR",
     "CLAUDE_LANDINGS_FILE",
     "CLAUDE_ROLE",
+    "CLAUDE_PROJECT_DIR",
 )
 
 REGISTER = """# Rulings register
@@ -58,7 +59,9 @@ class OnBoardTest(unittest.TestCase):
     the environment and nothing else: no disk, no git, no subprocess."""
 
     def setUp(self):
-        self.saved = {name: os.environ.get(name) for name in ("CLAUDE_BOARD_ROOT", "CLAUDE_BOARD_PREFIXES")}
+        self.saved = {name: os.environ.get(name)
+                      for name in ("CLAUDE_BOARD_ROOT", "CLAUDE_BOARD_PREFIXES", "CLAUDE_PROJECT_DIR")}
+        os.environ.pop("CLAUDE_PROJECT_DIR", None)
         os.environ["CLAUDE_BOARD_ROOT"] = "D:/Board"
         os.environ["CLAUDE_BOARD_PREFIXES"] = "AppRepo;evidence;kit"
 
@@ -115,6 +118,22 @@ class OnBoardTest(unittest.TestCase):
         self.assertFalse(hook.on_board(""))
         self.assertFalse(hook.on_board(None))
 
+    def test_a_folder_off_the_board_falls_back_to_the_project_folder(self):
+        """The payload cwd is the shell's current folder, and a `cd` moves it; the project folder is the
+        session's own and does not move."""
+        os.environ["CLAUDE_PROJECT_DIR"] = "D:\\Board\\AppRepo"
+        self.assertTrue(hook.on_board("D:/Board/OtherProject"))
+        self.assertTrue(hook.on_board("E:/elsewhere"))
+        self.assertTrue(hook.on_board(""))
+        os.environ["CLAUDE_PROJECT_DIR"] = "D:/Board/OtherProject"
+        self.assertFalse(hook.on_board("E:/elsewhere"))
+        self.assertTrue(hook.on_board("D:/Board/AppRepo"), "a cwd on the board is answered for itself")
+
+    def test_the_project_folder_answers_for_an_empty_cwd_with_no_root_declared(self):
+        os.environ.pop("CLAUDE_BOARD_ROOT", None)
+        os.environ["CLAUDE_PROJECT_DIR"] = "C:/anywhere"
+        self.assertTrue(hook.on_board(""))
+
     def test_without_a_root_every_folder_is_on_the_board(self):
         """The kit ships no board. A project that never declares one keeps the whole block,
         which is the behaviour every install had before the gate."""
@@ -145,11 +164,13 @@ class BoardGateTest(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def run_hook(self, cwd, args=()):
+    def run_hook(self, cwd, args=(), project=None):
         env = os.environ.copy()
         for name in BOARD_VARS:
             env.pop(name, None)
         env["PYTHONIOENCODING"] = "utf-8"
+        if project:
+            env["CLAUDE_PROJECT_DIR"] = project
         env["CLAUDE_BOARD_ROOT"] = self.board
         env["CLAUDE_RULINGS_FILE"] = self.register
         env["CLAUDE_CHECKPOINT_DIR"] = os.path.join(self.tmp, "checkpoints")
@@ -184,6 +205,15 @@ class BoardGateTest(unittest.TestCase):
         self.assertNotIn("Rulings (", out)
         self.assertNotIn("NOTES.md", out)
         self.assertEqual(out.count("\n\n"), 0, "one paragraph and no more: %r" % out)
+
+    def test_a_shell_that_left_the_board_keeps_the_session_its_block(self):
+        for args in ((), ("--rulings",)):
+            out = self.run_hook(self.off, args, project=self.board)
+            self.assertIn("Seat: ", out, args)
+            self.assertIn("a ruling the block must print", out, args)
+
+    def test_a_session_whose_project_is_off_the_board_stays_off(self):
+        self.assertEqual("", self.run_hook(self.off, ("--rulings",), project=self.off))
 
     def test_compact_mode_on_the_board_keeps_the_block(self):
         out = self.run_hook(self.board)

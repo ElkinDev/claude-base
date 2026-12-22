@@ -6,7 +6,8 @@ No model runs. Both modes open with the seat block: which chair the pane holds, 
 when nothing launched the session, and the newest resume brief of that seat. Both then print the
 open owner asks of the newest dated decisions file, then the planned ledger at the seat that keeps
 one, then the pulse, before the rulings: a full block at a session start, the count and the last
-written ask after a compaction, and nothing to a subagent. With --rulings it prints the seat block,
+written ask after a compaction, and nothing to a subagent. After a compaction the same seat also gets
+the owner verdicts, right after the seat block. With --rulings it prints the seat block,
 the asks, the planned ledger, the pulse and the rulings block and nothing else, which is what
 a SessionStart on startup, resume, clear or fork wires; stdin is read there too, because the
 payload is what tells a subagent from the session that launched it: agent_id, never agent_type
@@ -15,9 +16,9 @@ session, not a subagent (https://code.claude.com/docs/en/hooks, Common input fie
 SessionStart input, where agent_type is "present when you start Claude Code with
 claude --agent <name>").
 
-Both modes are gated on the board: a session whose folder is not under CLAUDE_BOARD_ROOT
-(and, when prefixes are configured, not under one of them) is handed nothing of the board,
-neither seat nor register nor sheet nor brief, because none of it describes its work.
+Both modes are gated on the board: a session whose folder and project folder are both outside
+CLAUDE_BOARD_ROOT (and, when prefixes are configured, not under one of them) is handed nothing of
+the board, neither seat nor register nor sheet nor brief, because none of it describes its work.
 
 The block states facts and gives no orders. An instruction to re-read a file is paid for
 on every compaction and is acted on whether or not the summary already carries the answer,
@@ -135,23 +136,30 @@ def on_board(cwd):
     (<root>/<prefix>-abc/app) is on the board and a sibling of the prefix is not; a prefix may
     name a path below the root (worktrees/<repo>), with either separator. An empty cwd is off
     the board: nothing is known about it, so nothing is printed for it.
+
+    The payload cwd is the shell's current folder, so one `cd` out of the board would cost the
+    session every block of its next compaction. A cwd off the board falls back to CLAUDE_PROJECT_DIR,
+    the session's own project folder, which Claude Code sets for hook commands; a cwd on the board
+    is answered for itself.
     """
-    path = str(cwd or "").replace("\\", "/").rstrip("/").lower()
-    if not path:
-        return False
     root = (os.environ.get("CLAUDE_BOARD_ROOT") or BOARD_ROOT).replace("\\", "/").rstrip("/").lower()
-    if not root:
-        return True
     raw = os.environ.get("CLAUDE_BOARD_PREFIXES")
     # a prefix may name a path below the root, typed with either separator; edge separators are kept, so an entry
     # of "/" or "\\" alone matches nothing instead of every child (review kit-boardslash r1 MAJOR 1)
     prefixes = [p.strip().replace("\\", "/").lower() for p in (raw.split(";") if raw else BOARD_PREFIXES) if p.strip()]
-    if path == root:
-        return True
-    if not path.startswith(root + "/"):
-        return False
-    rest = path[len(root) + 1:]
-    return not prefixes or any(rest.startswith(p) for p in prefixes)
+
+    def under(folder):
+        path = str(folder or "").replace("\\", "/").rstrip("/").lower()
+        if not path:
+            return False
+        if not root or path == root:
+            return True
+        if not path.startswith(root + "/"):
+            return False
+        rest = path[len(root) + 1:]
+        return not prefixes or any(rest.startswith(p) for p in prefixes)
+
+    return under(cwd) or under(os.environ.get("CLAUDE_PROJECT_DIR"))
 
 
 RULINGS_FILE = os.path.join(os.path.expanduser("~"), ".claude", "rulings.md")
@@ -514,28 +522,48 @@ PLANNED_MORE = "\n[planned ledger cut, open the ledger]"
 PLANNED_FAILED = "Planned ledger: the block failed (%s), run python %s"
 
 
-def planned_block(data, room=PLANNED_ROOM, compact=False):
-    """The planned ledger's block for PLANNED_SEAT, at most `room` characters (a module that overruns its room is cut
-    with PLANNED_MORE, so it never takes the rulings' room); "" for a subagent, another seat or no module at the
-    default path; one PLANNED_FAILED line for a configured module that is missing or raises. Never raises."""
+# The owner verdicts: the owner's latest word on each deliverable or standing question, for the seat that also keeps the
+# planned ledger, after a compaction only, because a summary keeps the work and drops what was said about it. Printed
+# right after the seat block, so the cut at CAP never reaches it, and its length comes off the rulings block: the two
+# share RULINGS_CAP and the output does not grow. The module at VERDICTS_PY owns the register it reads and exposes
+# session_block(room); CLAUDE_VERDICTS_PY names another one, and a missing or failing one is treated as the ledger's.
+VERDICTS_PY = os.path.join(os.path.expanduser("~"), ".claude", "tools", "owner-verdicts.py")
+VERDICTS_ROOM = RULINGS_CAP // 2
+VERDICTS_MORE = "\n[owner verdicts cut, open the register]"
+VERDICTS_FAILED = "Owner verdicts: the block failed (%s), run python %s"
+
+
+def module_block(data, variable, default, room, more, failed, **options):
+    """What the session_block(room, **options) of a seat's own module returns, for PLANNED_SEAT, at most `room`
+    characters (a module that overruns its room is cut with `more`, so it never takes the rulings' room); "" for a
+    subagent, another seat or no module at the default path; one `failed` line for a module `variable` names that is
+    missing, and for any module that raises. Never raises."""
     if is_subagent(data) or seat() != PLANNED_SEAT:
         return ""
-    configured = os.environ.get("CLAUDE_PLANNED_PY")
-    script = configured or PLANNED_PY
+    configured = os.environ.get(variable)
+    script = configured or default
     if not configured and not os.path.isfile(script):
         return ""
     try:
         import importlib.util
         sys.dont_write_bytecode = True
-        spec = importlib.util.spec_from_file_location("planned_check", script)
+        spec = importlib.util.spec_from_file_location("seat_module", script)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        text = str(mod.session_block(room, compact=compact) or "")
+        text = str(mod.session_block(room, **options) or "")
     except BaseException as e:  # a module that calls sys.exit still leaves the hook its output
-        return PLANNED_FAILED % (type(e).__name__, script)
+        return failed % (type(e).__name__, script)
     if len(text) > room:
-        text = text[:max(room - len(PLANNED_MORE), 0)] + PLANNED_MORE
+        text = text[:max(room - len(more), 0)] + more
     return text
+
+
+def planned_block(data, room=PLANNED_ROOM, compact=False):
+    return module_block(data, "CLAUDE_PLANNED_PY", PLANNED_PY, room, PLANNED_MORE, PLANNED_FAILED, compact=compact)
+
+
+def verdicts_block(data, room=VERDICTS_ROOM):
+    return module_block(data, "CLAUDE_VERDICTS_PY", VERDICTS_PY, room, VERDICTS_MORE, VERDICTS_FAILED)
 
 
 STARTUP_PULSE_MIN = 100  # room kept for the pulse at a session start (its dropped-for-room line is about 80)
@@ -659,8 +687,11 @@ def main():
         planned = planned_block(data, PLANNED_COMPACT_ROOM, compact=True)
         if planned:
             out.append(planned)
+        verdicts = verdicts_block(data)
+        if verdicts:
+            out.insert(1 if block else 0, verdicts)
         pulse_at = len(out)
-        out.append(rulings_block())
+        out.append(rulings_block(RULINGS_CAP - len(verdicts) - 2 if verdicts else RULINGS_CAP))
         sheet = state_sheet()
         if sheet:
             out.append(sheet)

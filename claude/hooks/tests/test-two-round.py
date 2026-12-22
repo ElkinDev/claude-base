@@ -201,5 +201,56 @@ class TwoRound(Base):
         self.assertEqual(self.hook("", raw=json.dumps({"tool_name": "Write", "tool_input": {"file_path": 5}})), "")
 
 
+class RoundOrderTest(Base):
+    """A bulk write (a copy, a checkout, a restore) can leave a diagnosis a few milliseconds older than the reviews it
+    answers. Two names that both carry -r<N> are ordered by the day in the name, then by the round, never by mtime."""
+
+    def at(self, name, text, ts):
+        path = os.path.join(self.reviews, name)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.utime(path, (ts, ts))
+        return path
+
+    def test_a_bulk_write_leaves_one_block_after_the_diagnosis(self):
+        base = time.time() - 600
+        self.at("review-login-form-r6-2026-11-21.md", "Verdict: BLOCK\n", base - 30000)
+        self.at("review-login-form-r7-2026-11-21.md", "Verdict: CLEAR\n", base - 29000)
+        self.at("diagnosis-login-form-r5-2026-11-22.md", "# Diagnosis: login-form\n", base)
+        r6 = self.at("review-login-form-r6-2026-11-22.md", "Verdict: BLOCK\n", base + 0.0025)
+        self.at("review-login-form-r4-2026-11-22.md", "Verdict: BLOCK\n", base + 0.0107)
+        r5 = self.at("review-login-form-r5-2026-11-22.md", "Verdict: BLOCK\n", base + 0.0257)
+        self.assertEqual(self.hook(r6), "")
+        self.assertEqual(self.hook(r5), "")
+
+    def test_the_rounds_after_the_diagnosis_count_whatever_their_mtime(self):
+        same = time.time() - 600  # one mtime for all: by mtime nothing is after the diagnosis
+        self.at("diagnosis-login-form-r5-2026-11-22.md", "# Diagnosis\n", same)
+        for n in (4, 5, 6):
+            self.at("review-login-form-r%d-2026-11-22.md" % n, "Verdict: BLOCK\n", same)
+        r7 = self.at("review-login-form-r7-2026-11-22.md", "Verdict: BLOCK\n", same)
+        self.assertIn("login-form has 2 BLOCK reviews since its last diagnosis "
+                      "(review-login-form-r6-2026-11-22.md, review-login-form-r7-2026-11-22.md)",
+                      self.notice(self.hook(r7)))
+
+    def test_the_day_in_the_name_orders_before_the_round(self):
+        same = time.time() - 600
+        self.at("diagnosis-login-form-r5-2026-11-21.md", "# Diagnosis\n", same)
+        self.at("review-login-form-r1-2026-11-22.md", "Verdict: BLOCK\n", same)
+        r2 = self.at("review-login-form-r2-2026-11-22.md", "Verdict: BLOCK\n", same)
+        self.assertIn("login-form has 2 BLOCK reviews", self.notice(self.hook(r2)))
+
+    def test_a_name_with_no_round_keeps_the_mtime_order(self):
+        base = time.time() - 600
+        self.at("review-late-r6-%s.md" % DAY, "Verdict: BLOCK\n", base)
+        self.at("diagnosis-late-%s.md" % DAY, "# Diagnosis\n", base + 120)
+        late = self.at("review-late-r7-%s.md" % DAY, "Verdict: BLOCK\n", base + 60)
+        self.assertEqual(self.hook(late), "", "a diagnosis with no round written after both covers them by mtime")
+        self.at("diagnosis-mix-r2-%s.md" % DAY, "# Diagnosis\n", base)
+        self.at("mix-%s.md" % DAY, "Verdict: BLOCK\n", base + 60)
+        mix = self.at("review-mix-%s.md" % DAY, "Verdict: BLOCK\n", base + 120)
+        self.assertIn("mix has 2 BLOCK reviews", self.notice(self.hook(mix)))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

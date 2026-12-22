@@ -16,7 +16,9 @@ Bash too, since a project that writes its reviews with a shell heredoc never cal
 for .md paths in a reviews folder, MSYS /c/ forms and paths relative to the payload's cwd or to a folder the
 command cds into included, and each is checked as if it had just been written. A read of such a file is checked
 too; the notice still needs the rule's condition and still comes once per key.
-Only files changed in the last 7 days count, and only reviews newer than the newest diagnosis of the piece.
+Only files changed in the last 7 days count, and only reviews after every diagnosis of the piece. Two files whose
+names both carry -r<N> are ordered by the day in the name, then by the round; a file with no round falls back to the
+file times, since a bulk write (a copy, a checkout) can leave a diagnosis older than the reviews it answers.
 The notice is due when at least two of those reviews are blocks and the newest review is one of them.
 
 One notice per (folder, piece, newest diagnosis, N) as additionalContext. State in two-round-state.json,
@@ -78,9 +80,22 @@ def diag_matches(name, piece, head):
                 re.search(r"(?<![\w-])%s(?![\w-])" % re.escape(piece), head))
 
 
+def order_key(m, mt):
+    """(mtime, day, round or None) of a file whose name REVIEW_NAME matched."""
+    return mt, m.group("day"), int(m.group("round")) if m.group("round") else None
+
+
+def written_after(a, b):
+    """True when file a comes after file b, both as order_key gives them: by day and round when both names carry a
+    round, else by mtime."""
+    if a[2] is not None and b[2] is not None:
+        return (a[1], a[2]) > (b[1], b[2])
+    return a[0] > b[0]
+
+
 def piece_state(folder, piece, now):
-    """(newest diagnosis mtime, [(mtime, path, verdict)] of the piece's reviews after it)."""
-    reviews, diag = [], 0.0
+    """(newest diagnosis mtime, [(mtime, path, verdict)] of the piece's reviews after every diagnosis of it)."""
+    reviews, diags = [], []
     for path in glob.glob(os.path.join(folder, "*.md")):
         m = REVIEW_NAME.match(os.path.basename(path))
         if not m:
@@ -93,10 +108,11 @@ def piece_state(folder, piece, now):
             continue
         if m.group("diag"):
             if diag_matches(m.group("piece"), piece, head_line(path)):
-                diag = max(diag, mt)
+                diags.append(order_key(m, mt))
         elif m.group("piece") == piece:
-            reviews.append((mt, path.replace("\\", "/")))
-    verdicts = [(mt, p, verdict(p)) for mt, p in sorted(reviews) if mt > diag]
+            reviews.append((mt, path.replace("\\", "/"), order_key(m, mt)))
+    diag = max((d[0] for d in diags), default=0.0)
+    verdicts = [(mt, p, verdict(p)) for mt, p, key in sorted(reviews) if all(written_after(key, d) for d in diags)]
     return diag, verdicts
 
 
