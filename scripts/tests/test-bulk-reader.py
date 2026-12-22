@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests the bulk-reader agent, its skill, and the two agent definitions that cite it.
 
-The bulk reader is the one explicit exception to the rule that work agents run on Opus: it reads
+The bulk reader is the explicit exception to the rule that work agents run on Opus or Sonnet: it reads
 large files whole on a cheap model and returns bullets, so a reviewer or an analyst can orient
 itself over an 841-line file without carrying the file in its own window. The exception only pays
 while three properties hold, and each of them is asserted here rather than left to a habit.

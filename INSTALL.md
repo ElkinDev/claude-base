@@ -107,7 +107,8 @@ Nothing you already have is overwritten or deleted. Any file the installer did n
 backed up, kept exactly as it is, and the kit version lands beside it as `<name>.new` for you to
 merge by hand. If you already had a `settings.json`, that means `settings.json.new`: keep your own
 keys and add the `statusLine` block and the compaction hooks (PreCompact checkpoint with summary steering, PostCompact summary
-persistence, SessionStart recovery; see `docs/CONTEXT-ECONOMICS.md`). That hand merge is needed once:
+persistence, SessionStart recovery; see `docs/CONTEXT-ECONOMICS.md`). Copy the `modelSettings` entry
+too: a top-level `effortLevel` does not reach Opus 5.6, which runs at medium without it. That hand merge is needed once:
 see Updating below for what later runs do on their own.
 
 ### Updating
