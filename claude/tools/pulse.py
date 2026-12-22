@@ -35,8 +35,9 @@ Backups are off until PULSE_BACKUPS names them, a list of <label>=<glob> entries
 Windows, ":" elsewhere), each glob under the root or absolute. A backup task that stops leaves no error anywhere, so
 the pulse reads the copies themselves: one line "DUE backup <label>: ..." when the newest file that matches is older
 than PULSE_BACKUP_DAYS days (default 2), when none matches, or when the folder cannot be read. Name the glob so that
-it matches only what the task writes: a copy made by hand hides a dead task. These lines come first, do not change the
-exit code, and with --if-set they print even on a machine with no register.
+it matches only what the task writes: a copy made by hand hides a dead task. These lines come after the register's
+problem lines and before the mechanisms, do not change the exit code, and with --if-set they print even on a machine
+with no register.
 
 Every item carries a key, so a decision row can cite it and a grep can join the two files: pulse:<id> for a
 mechanism, pulse:backup-<label> for a backup, pulse:w-<8 hex> for a warning (sha1 of its text), pulse:register-<8 hex> for a malformed register line
@@ -189,7 +190,10 @@ def backups(now):
     out, days, raw = [], BACKUP_DAYS, (os.environ.get("PULSE_BACKUP_DAYS") or "").strip()
     if raw:
         try:
-            days = float(raw)
+            value = float(raw)
+            if not 0 <= value < float("inf"):  # nan and inf would switch the check off in silence
+                raise ValueError(raw)
+            days = value
         except ValueError:
             out.append("DUE backup limit: PULSE_BACKUP_DAYS is %r, not a number of days; %g used [pulse:backup-limit]"
                        % (raw, days))
@@ -215,7 +219,8 @@ def backups(now):
                     label, name, dt.datetime.fromtimestamp(when).strftime("%Y-%m-%d %H:%M"), int(age), days, key))
             continue
         folder = os.path.dirname(path)
-        while glob.has_magic(folder):
+        # The "?" of the \\?\ prefix reads as magic on every parent, up to the one that is its own parent
+        while glob.has_magic(folder) and os.path.dirname(folder) != folder:
             folder = os.path.dirname(folder)
         try:  # glob is silent on a folder it cannot list, and an unplugged disk is not an empty one
             os.listdir(folder)

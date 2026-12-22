@@ -62,9 +62,9 @@ def main():
             env.pop(name, None)
         return env
 
-    def run(env, *args):
+    def run(env, *args, timeout=60):
         return subprocess.run([sys.executable, SCRIPT] + list(args), capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", env=env, timeout=60)
+                              errors="replace", env=env, timeout=timeout)
 
     later = (dt.date.today() + dt.timedelta(days=30)).isoformat()
     today = dt.date.today().isoformat()
@@ -214,6 +214,35 @@ def main():
                     and wrong[1][0] == "DUE backup limit: PULSE_BACKUP_DAYS is 'weekly', not a number of days; 2 used "
                                        "[pulse:backup-limit]" and "(limit 2) [pulse:backup-db]" in wrong[1][1])
         check("PULSE_BACKUP_DAYS moves the limit; a value that is no number is named and 2 is used", backups_limit)
+
+        def backups_limit_not_finite():
+            env = dict(setup(head, [], files=[("db/a.dump", ago(30))]), PULSE_BACKUPS="db=db/*.dump")
+            for raw in ("nan", "inf", "-inf", "-1"):
+                code, lines = backup_lines(dict(env, PULSE_BACKUP_DAYS=raw))
+                if not (code == 0 and len(lines) == 2 and lines[0] == "DUE backup limit: PULSE_BACKUP_DAYS is %r, not "
+                        "a number of days; 2 used [pulse:backup-limit]" % raw
+                        and "(limit 2) [pulse:backup-db]" in lines[1]):
+                    return False
+            return True
+        check("a PULSE_BACKUP_DAYS that is not finite or is negative is named and 2 is used", backups_limit_not_finite)
+
+        def backups_long_path_prefix():
+            env = setup(head, [])
+            gone = "\\\\?\\" + os.path.join(tmp, "nofolder", "*.zip")
+            r = run(dict(env, PULSE_BACKUPS="db=" + gone), timeout=20)
+            lines = [x for x in r.stdout.splitlines() if "backup" in x]
+            return r.returncode == 0 and len(lines) == 1 and lines[0].endswith("[pulse:backup-db]")
+        if os.name == "nt":  # only there does the prefix keep the "?" that reads as magic on every parent
+            check("a glob with the long path prefix that matches nothing ends and names its backup",
+                  backups_long_path_prefix)
+
+        def backups_order_as_documented():
+            env = setup(head + "a line with no fields\n", [])
+            out = run(dict(env, PULSE_BACKUPS="db=db/*.dump")).stdout.splitlines()
+            doc = " ".join(run(env, "--help").stdout.split())
+            return ("[pulse:register-" in out[1] and "[pulse:backup-db]" in out[2]
+                    and "come after the register's problem lines and before the mechanisms" in doc)
+        check("the backup lines follow the register's problem lines, and --help says so", backups_order_as_documented)
 
         def backups_malformed():
             env = dict(setup(head, []), PULSE_BACKUPS=os.pathsep.join(["just-a-path/*.zip", " ", "=x/*.zip", "db="]))
