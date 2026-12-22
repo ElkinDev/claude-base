@@ -276,6 +276,26 @@ class WaitingWatchTest(unittest.TestCase):
         self.agent([tool_call("python build.py", 25), tool_call("ls", 24), tool_result(23)])
         self.assertIn("has waited 23 min (idle transcript)", self.blocked())
 
+    def test_an_agent_silent_for_more_than_a_day_is_not_named(self):
+        # It died with no end record: idle, or with its last calls still the polls, there is nothing to stop.
+        self.spawn(minutes_ago=4000)
+        self.agent([tool_call("python build.py", 3991), tool_result(3990)])
+        self.assertIsNone(self.stop())
+        self.agent([tool_call(POLL, 3989), tool_call(POLL, 3988), tool_call(POLL, 3987)])
+        self.assertIsNone(self.stop())
+        self.assertNotIn("WAITING", self.log_text())
+
+    def test_an_agent_idle_for_less_than_a_day_is_still_named(self):
+        self.spawn(minutes_ago=1400)
+        self.agent([tool_call("python build.py", 1381), tool_result(1380)])
+        self.assertIn("has waited 1380 min (idle transcript)", self.blocked())
+
+    def test_a_transcript_line_that_is_no_object_does_not_stop_the_log(self):
+        self.append(self.parent, [["async_launched"], [{"type": "user"}]])
+        self.spawn(minutes_ago=1)
+        self.assertIsNone(self.stop())
+        self.assertIn(" 11111111 1 poller\n", self.log_text())
+
     def test_a_foreground_tool_still_running_is_not_idle(self):
         self.spawn()
         self.agent([tool_call("python render.py", 25)])  # no tool_result yet

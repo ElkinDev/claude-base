@@ -15,7 +15,8 @@ Waiting watch: an agent that only waits holds a context open and pays for it, an
 shows it. A live agent older than WAIT_MIN minutes is read from the tail of its own transcript and counts as
 waiting when its last three tool calls only wait or poll and the first of them is older than WAIT_MIN, or when
 its newest entry is older than WAIT_MIN with no tool call still running. An agent whose task-notification says it
-waits on its own background work or on a shell counts too, live or not, once that notification is WAIT_MIN old. A
+waits on its own background work or on a shell counts too, live or not, once that notification is WAIT_MIN old. An
+agent whose transcript has been silent for more than a day died with no end record and is not named. A
 waiting agent gets one WAITING row in the log, which agents-in-flight.py skips, and the turn end is refused with
 {"decision": "block", "reason": ...}, at most once per REPORT_GAP_MIN minutes and MAX_BLOCKS times per agent. A
 Stop that is a refusal's own continuation (stop_hook_active) passes, so it never loops. The other two Stop hooks,
@@ -48,7 +49,7 @@ REPORT_GAP_MIN = 30
 MAX_BLOCKS = 3
 TAIL_BYTES = 256 * 1024  # what is read of an agent's own transcript
 MAX_POLL_CMD = 600  # a longer command does more than wait
-NOTE_MAX_AGE = 86400  # a notification older than a day was replayed, not just delivered
+NOTE_MAX_AGE = 86400  # older than a day, a notification was replayed and a silent agent is dead
 BG_WAIT_RE = re.compile(
     r"waiting on (?:its own background work|\d+ shells?)|holds? (?:a|its own) (?:background )?shell", re.I)
 CMD_POS = r"(?:^|[;&|({]|\b(?:do|then|else)\b)\s*"
@@ -194,6 +195,8 @@ def classify_waiting(entry, now, wait):
                         calls.append((block.get("name"), (block.get("input") or {}).get("command"), stamp))
             if newest is None:
                 newest = os.path.getmtime(path)
+            if now - newest > NOTE_MAX_AGE:
+                return None  # it died with no end record: there is nothing left to stop
             idle = (now - newest) / 60.0
             if idle > wait and not running:
                 return "idle transcript", int(idle)
@@ -292,6 +295,8 @@ def main():
                     record = json.loads(line)
                 except ValueError:
                     continue
+                if not isinstance(record, dict):
+                    continue
                 result = record.get("toolUseResult") or {}
                 if isinstance(result, dict) and result.get("status") == "async_launched" and result.get("agentId"):
                     aid = result["agentId"]
@@ -307,7 +312,7 @@ def main():
                     record = json.loads(line)
                 except ValueError:
                     record = None
-                if record and record.get("type") == "user":
+                if isinstance(record, dict) and record.get("type") == "user":
                     note_background_waits(record, waits, now)
                     content = (record.get("message") or {}).get("content")
                     is_text = isinstance(content, str) or (
