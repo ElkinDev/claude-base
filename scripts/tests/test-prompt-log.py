@@ -319,8 +319,16 @@ class RecoverCutTest(PromptLogCase):
 
     def test_an_automated_message_is_cut_to_the_end_of_the_entry(self):
         text = "[automated nightly 08:00] the ledger has rows that are due today and need a decision"
-        self.assertEqual(["look first [message cut: the ledger has rows that are due today and need a decision]"],
-                         self.shown("look first " + text))
+        self.assertEqual(["go [message cut: agent x done] [message cut: the ledger has rows that are due today and need a"
+                          " decision]"], self.shown("go <task-notification>agent x done</task-notification> " + text))
+
+    def test_a_marker_inside_typed_words_cuts_nothing(self):
+        typed = ("please fix the [automated tests] job, then deploy it to staging, never to production",
+                 "<pasted_content>the log I found</pasted_content> rerun the [automated tests] job")
+        self.assertEqual(list(typed), self.shown(*typed))
+        shutil.rmtree(self.checkpoints)
+        named = "ask the deploy-bot: build why it is late"
+        self.assertEqual([named], self.shown(named, CLAUDE_PROMPT_LOG_MARKERS="deploy-bot: build"))
 
     def test_a_long_cut_piece_keeps_sixty_characters(self):
         shown = self.shown("go " + self.PEER % ("w" * 80))

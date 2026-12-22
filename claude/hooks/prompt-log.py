@@ -14,8 +14,9 @@ every SessionStart source, not only compact, so a resumed, cleared or forked ses
 same block back; it prints nothing for an agent, whose brief is all it reads.
 
 Scripts and other sessions send text into the pane too, and it is logged as a prompt, so --recover cuts
-it before it counts the last KEEP entries: a tagged message by its tags, an untagged one from its marker
-to the end of the entry, each leaving a short label, and an entry with nothing typed left is not printed.
+it before it counts the last KEEP entries: a tagged message by its tags, an untagged one, whose marker
+opens the entry or follows a tag, from there to the end of the entry, each leaving a short label, and an
+entry with nothing typed left is not printed.
 Nothing marks where an untagged message ends, so words typed after one in the same entry go with it; the
 block ends with the number of entries left out, and the file keeps every entry whole. The untagged marker
 is "[automated ...]"; CLAUDE_PROMPT_LOG_MARKERS adds more, a semicolon list of the words a message starts
@@ -200,9 +201,9 @@ def append(data):
 
 
 def untagged_marker():
-    """The pattern an untagged script message starts with: the fixed marker plus the configured ones, whole words."""
+    """The pattern an untagged script message starts with: the fixed marker plus the configured ones."""
     extra = [m.strip() for m in (os.environ.get("CLAUDE_PROMPT_LOG_MARKERS") or "").split(";") if m.strip()]
-    return re.compile("|".join([AUTOMATED] + [r"(?<!\S)" + re.escape(m) for m in extra]))
+    return re.compile("|".join([AUTOMATED] + [re.escape(m) for m in extra]))
 
 
 def pieces(text, marker):
@@ -210,12 +211,9 @@ def pieces(text, marker):
     out, at = [], 0
 
     def untagged(piece):
-        start = marker.search(piece)
-        if start:
-            out.append((True, piece[:start.start()]))
-            out.append((False, piece[start.start():]))
-        else:
-            out.append((True, piece))
+        # A piece starts the entry or follows a tag, and only there does a marker open a message: inside typed
+        # words it is the person quoting it.
+        out.append((not marker.match(piece.lstrip()), piece))
 
     for match in TAGGED_RE.finditer(text):
         untagged(text[at:match.start()])
