@@ -38,8 +38,9 @@ Every line below is a law. Cite laws by their words in briefs; never paraphrase 
 ## Lane conduct
 
 - Agents never wait alive: launch long work from your own session and end the turn.
-- Waiting for a mutex or any slow condition is one blocking foreground call, repeated silently; turn-polling a wait is banned.
-- No single wait runs longer than 270 seconds, the sliding prompt cache's five minutes less the round trip: wait for a marker with `sh "$HOME/.claude/tools/wait-marker.sh" <file>` on a POSIX shell, including Git Bash on Windows, or with `powershell -NoProfile -File "$HOME\.claude\tools\wait-marker.ps1" <file>` typed in PowerShell, and call it again on exit 3; after thirty minutes without the marker, commit what exists, leave the checkpoint in the report and end the turn.
+- A subagent never waits in a loop: at most 60 s of sleep in one call, 120 s with adb; anything longer it starts detached, writes its state and ends the turn with the exit file's path and the likely time.
+- Waiting for a mutex or any slow condition, in a main session or a pane lane, is one blocking foreground call, repeated silently; turn-polling a wait is banned.
+- No single wait of a main session or a pane lane runs longer than 270 seconds, the sliding prompt cache's five minutes less the round trip: wait for a marker with `sh "$HOME/.claude/tools/wait-marker.sh" <file>` on a POSIX shell, including Git Bash on Windows, or with `powershell -NoProfile -File "$HOME\.claude\tools\wait-marker.ps1" <file>` typed in PowerShell, and call it again on exit 3; after thirty minutes without the marker, commit what exists, leave the checkpoint in the report and end the turn.
 - While a gate runs, bank the next scope item it does not compile, and end the turn only when nothing remains doable without the verdict.
 - Never pause with an uncommitted tree: commit the checkpoint first, then wait.
 - An agent keeps no notes file; its checkpoint is its final report plus the board line, and findings worth keeping go to `docs/` in main before the worktree is removed.
