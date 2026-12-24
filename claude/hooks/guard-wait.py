@@ -12,8 +12,8 @@ What is refused, in a call of a subagent that is not sent with run_in_background
   list, seq, a brace range, a counter that the loop raises) or a clock (SECONDS, `date +%s`, Get-Date);
 - a tail -f, Get-Content -Wait, Wait-Process or Wait-Job with no short timeout. A `wait` on jobs that the same call
   started gathers its own work and passes, one job or many, and so do Wait-Job after Start-Job and Wait-Process after
-  Start-Process -PassThru; what those jobs sleep counts, so `sleep 90 & wait` is refused, unless the call ends the job
-  first (`kill $M; wait $M`, Stop-Job);
+  Start-Process -PassThru; what those jobs sleep counts, the text that Start-Process hands to a shell too, so
+  `sleep 90 & wait` is refused, unless the call ends the job first (`kill $M; wait $M`, Stop-Job);
 - the kit's wait-marker.sh or wait-marker.ps1 counts like a loop: its seconds, 270 when the call names none;
 - the third short poll of one agent within POLL_WINDOW seconds (600). A poll is a call that sleeps and otherwise only
   looks (cat, tail, grep, ls, date, a process list), or one that sleeps LONG_PAUSE seconds (30) or more. A shorter
@@ -40,6 +40,7 @@ guard-wait.log beside this file (GUARD_WAIT_LOG moves it): time, agent, agent ty
 the command. The polls of each agent are kept in guard-wait-state/ (GUARD_WAIT_STATE_DIR moves it) for a day. Any error
 exits 0 with no output, so the hook never blocks by accident.
 """
+import fnmatch
 import json
 import math
 import os
@@ -495,10 +496,11 @@ class Reader:
 
     def __init__(self):
         self.values, self.functions = {}, {}
-        self.jobs = []  # (the seconds, what has no end, its name) of each background job that no `wait` gathered yet
+        self.jobs = []  # (the seconds, what has no end, its names) of each background job that no `wait` gathered yet
         self.last, self.started = "", 0  # the name of the last job, which is what $! holds, and how many there were
         self.strings, self.programs = [], {}  # PowerShell: the quoted texts, and the program a variable names
         self.tables = {}  # PowerShell: the arguments that a hash table holds, for a splat
+        self.job_id = -1  # PowerShell: the number of the last job; each one takes two, 1, 3, 5
         self.phone = self.works = False
         self.endless = ""  # what has no end, for the refusal's text
         self.steps = 0
@@ -553,7 +555,8 @@ class Reader:
         self.stop(gone)
 
     def stop(self, names):
-        self.jobs = [(0, "", job[2]) if job[2] in names else job for job in self.jobs]
+        names = set(names)
+        self.jobs = [job if names.isdisjoint(job[2].split()) else (0, "", job[2]) for job in self.jobs]
 
     def gather(self, limit=ENDLESS):
         """The most that a `wait` on the jobs of this call can take beside their work. What it took is not counted
@@ -884,7 +887,8 @@ class Reader:
             self.strings.append(re.sub(r"^@?['\"]|['\"]@?$", "", match.group()))
             return '"%d"' % (len(self.strings) - 1)
         text = re.sub(r"`\r?\n", " ", PS_DATA.sub(taken, text))
-        text = re.sub(r"(?<=[;|{(}\n=&])\s+", "", text.strip())  # a command starts right behind its mark
+        # A command starts right behind its mark. A line break behind a } ends the statement, unless a pipe follows.
+        text = re.sub(r"(?<=[;|{(\n=&])\s+|(?<=})(?:\s+(?=\|)|[^\S\n]+)", "", text.strip())
         for name, value in re.findall(r"\$(\w+)\s*=([^;\n]*)", text):  # $adb = "...\\adb.exe"; & $adb shell
             found = re.findall(r'"(\d+)"|\bGet-Command\s+([\w.:\\/-]+)', value, re.I)
             if found:
@@ -923,9 +927,10 @@ class Reader:
                 i = mark.end()
             else:
                 break
-        flat += text[last:stop]
-        flat = re.sub(r"(?<=\s)@(\w+)", lambda m: self.tables.get(m.group(1).lower(), m.group()), flat)
-        return text[start:stop], flat, blocks
+        return text[start:stop], self.splat(flat + text[last:stop]), blocks
+
+    def splat(self, text):
+        return re.sub(r"(?<=\s)@(\w+)", lambda m: self.tables.get(m.group(1).lower(), m.group()), text)
 
     def called(self, by, name):
         """The command that a name runs, in small letters, or "" for a value, a number or a keyword."""
@@ -942,6 +947,56 @@ class Reader:
                 self.values.get("ps " + part[1:].lower(), part) if part[0] == "$" else part
                 for part in re.findall(r'"\d+"|[^\s"]+', re.sub(r"[\d*]?>>?\s*[^\s>]+", " ", text))]
 
+    def handed(self, rest):
+        """What a Start-Process hands to a shell, as the arguments of run(), or None when it starts another program."""
+        text = re.sub(r"@?\(([\s,\"\w$.]*)\)",  # a list loses its brackets, so that its texts can be read
+                      lambda m: " %s " % " ".join(m.group(1).split()), self.splat(rest))
+        file, given, flag = "", [], "file"
+        for part in re.findall(r'"\d+"|[^\s",]+', self.statement(text, 0, pairs(text))[1]):
+            if part[0] == "-":
+                flag = "list" if re.match(r"-a", part, re.I) else "value"
+                if re.match(r"-(?:f|pas|wait|n|l|u)", part, re.I):  # the program follows, or the flag takes no value
+                    flag = "list" if file else "file"
+                continue
+            part = self.strings[int(part[1:-1])] if part[0] == '"' else part
+            if flag == "list":
+                part = part.replace('`"', '"')
+                quoted = re.findall(r'"([^"]*)"|([^ "]+)', part) if part[:1] in ("-", "/", '"') else [(part, "")]
+                given += [one or other for one, other in quoted]
+            elif flag == "file":
+                file = part
+            flag = "list" if file else "file"
+        known = re.search(r"(?:^|[\\/])(powershell|pwsh|cmd|%s)(?:\.exe)?$" % "|".join(SHELLS), file, re.I)
+        return (known.group(1), given, None, False) if known else None
+
+    def shell(self, *call):
+        """The wait of a shell that Start-Process starts. A text that cannot be read does not hide the rest of the call."""
+        try:
+            return self.run(*call)
+        except Unreadable:
+            return 0
+
+    def ended(self, text):
+        """The names of the jobs that a Stop-Job ends: what its pipeline names, by variable, name or number, or every
+        job when all it holds is a Get-Job."""
+        self.steps += len(text) // 50 + len(self.jobs) // 10  # thousands of them in one call are given up
+        text = re.sub(r"-(?:erroraction|ea)[\s:]+\w+|:\$\w+", " ", text, flags=re.I)
+        words = [self.strings[int(word[1:-1])] if word[0] == '"' else word
+                 for word in re.findall(r'"\d+"|\$\w+|(?<![\w.$-])[\w*?][\w*?.-]*', text)]
+        words = {"job" + word if word.isdigit() else "_".join(word.lower().split()) for word in words}
+        names = {name for job in self.jobs for name in job[2].split()}
+        if words in ({"get-job"}, {"gjb"}):
+            return names
+        return words.union(*[fnmatch.filter(names, word) for word in words if re.search(r"[*?]", word)])
+
+    @staticmethod
+    def before(text, start, opens):
+        """What stands before a command in its pipeline."""
+        i = start
+        while i and (text[i - 1] not in ";\n{([=" or text[i - 1:i + 1] == "\n|"):
+            i = opens.get(i - 1, i - 1)
+        return text[i:start]
+
     def command(self, name, rest, flat):
         """The wait of one command of a PowerShell text: a program is read by run(), a cmdlet is work or a look."""
         writes = bool(re.search(r">\s*(?![>&\s]|\$null)", rest, re.I))
@@ -952,8 +1007,11 @@ class Reader:
             if name == "start-process":
                 if any(re.search(r"(?:^|[\\/])adb(?:\.exe)?$", part, re.I) for part in self.words(rest + " " + flat)):
                     self.phone = True
+                shell, waits = self.handed(rest), re.search(r"\s-wait\b", flat, re.I)
                 if re.search(r"\s-passthru\b", flat, re.I):
-                    self.jobs.append((0, "", ""))
+                    self.start(self.shell, *shell) if shell and not waits else self.jobs.append((0, "", ""))
+                if shell and waits:
+                    return self.shell(*shell)
             return 0
         return self.run(name, self.words(flat), None, writes)
 
@@ -967,6 +1025,7 @@ class Reader:
     def block(self, text):
         self.spend()
         total, i, ends = 0, 0, pairs(text)
+        opens = {end: start for start, end in ends.items()}
         while True:
             match = PS_NEXT.search(text, i)
             if not match:
@@ -986,8 +1045,11 @@ class Reader:
                         rest = rest.replace(part, " " * len(part), 1)
                     total += self.block(rest)
                     owner = re.search(r"(\$\w+)\s*\+?=$", text[max(0, match.start() - 60):match.start()])
-                    self.start(self.block, "\n".join([part[1:-1] for part in blocks]),
-                               name=owner.group(1).lower() if owner else "")
+                    called = re.search(r"\s-name[\s:]+(\"\d+\"|(?!\$_)[^\s\"]+)", flat, re.I)
+                    called = self.words(called.group(1))[0].split() if called else []
+                    self.job_id += 2
+                    names = [owner.group(1) if owner else "", "_".join(called), "job%d" % self.job_id]
+                    self.start(self.block, "\n".join([part[1:-1] for part in blocks]), name=" ".join(names).lower())
                     self.works = self.works or not blocks
                     i += len(rest)
                 elif name in PS_WAITS or name in PS_FOLLOWS and re.search(r"\s-wait\b", flat, re.I):
@@ -995,10 +1057,8 @@ class Reader:
                     total += self.held(name, flat)
                     i += len(rest)
                 else:
-                    if name == "stop-job":  # the jobs it names, or all of them
-                        start = max(text.rfind(mark, 0, match.start()) for mark in ";\n{")
-                        named = re.findall(r"\$\w+", text[start + 1:i].lower() + rest.lower())
-                        self.stop(named or [job[2] for job in self.jobs])
+                    if name == "stop-job":
+                        self.stop(self.ended(self.before(text, match.start(), opens) + " " + rest))
                     total += self.command(name, rest, flat)
             elif found == "do":
                 end = closing(text, i, "{", "}")

@@ -334,6 +334,70 @@ PS_WAITS = {
     "Receive-Job -Wait on a job of another call": "Receive-Job -Id 5 -Wait",
     "Wait-Job on a job that sleeps, another one stopped in a pipe": "$j = Start-Job { npm test }; $k = Start-Job { Start-Sleep 90 }; "
                                                                     "$j | Stop-Job; Wait-Job $k",
+    # a line break behind a block or a table ends the statement
+    "a sleep on the line behind the block of a job": "$j = Start-Job { npm test }\nStart-Sleep 900\nReceive-Job $j",
+    "a sleep on the line behind the block of a job, CRLF": "$j = Start-Job { npm test }\r\nStart-Sleep 900\r\nReceive-Job $j",
+    "a sleep on the line behind a job of three lines": "$j = Start-Job -ScriptBlock {\n  npm test\n}\n\nStart-Sleep -Seconds 900",
+    "a loop on the line behind the block of a job": "$j = Start-Job { npm test }\nwhile ($true) { Start-Sleep 5 }",
+    "a file loop on the line behind the block of a job": "Start-Job { npm test }\nwhile (-not (Test-Path a.exit)) { Start-Sleep 5 }",
+    "Get-Content -Wait on the line behind the block of a job": "Start-Job { npm test }\nGet-Content a.log -Wait",
+    "wait-marker.ps1 on the line behind the block of a job": "Start-Job { npm test }\n.\\wait-marker.ps1 a.exit 900",
+    "Wait-Job on two jobs of two lines, one with no end": "$a = Start-Job { npm test }\n$b = Start-Job { while(1){Start-Sleep 5} }\n"
+                                                          "Wait-Job $a, $b",
+    "Wait-Process with -PassThru on the line behind a table": "Start-Process npm -Environment @{ CI = '1' }\nCopy-Item a b -PassThru\n"
+                                                              "Wait-Process npm",
+    "a sleep in an else on the next line": "if ($a) { npm test }\nelse { Start-Sleep 90 }",
+    "a sleep in a catch on the next line": "try { npm test }\ncatch { Start-Sleep 90 }",
+    "a pipe on the next line": "& { 1..20 }\n  | ForEach-Object { Start-Sleep 5 }",
+    "a do loop with its while on the next line": "do { npm test; Start-Sleep 5 }\nwhile ($true)",
+    "a sleep on the same line behind a block": "if ($a) { npm test } Start-Sleep 90",
+    # Stop-Job ends the jobs it names, no other
+    "Wait-Job behind a Stop-Job of an empty list": "$j = Start-Job { Start-Sleep 300 }; @() | Stop-Job; Wait-Job $j",
+    "Wait-Job on a job that the line before a Stop-Job names": "$j = Start-Job { Start-Sleep 300 }\n$j\nStop-Job -Id 7\nWait-Job $j",
+    "Wait-Job on a job that the test of a Stop-Job names": "$j = Start-Job { Start-Sleep 300 }; if ($j) { Stop-Job -Id 7 }; Wait-Job $j",
+    "Wait-Job on a job beside a Stop-Job in brackets": "$j = Start-Job { Start-Sleep 300 }; echo $j (Stop-Job -Id 7); Wait-Job $j",
+    "Wait-Job with another job stopped by its number": "$j = Start-Job { while ($true) { Start-Sleep 5 } }; Stop-Job -Id 7; Wait-Job $j",
+    "Wait-Job with another job stopped by its name": "$j = Start-Job { while ($true) { Start-Sleep 5 } }; Stop-Job -Name other; "
+                                                     "Wait-Job $j",
+    "Wait-Job with a job of another call stopped by its variable": "$j = Start-Job { while ($true) { Start-Sleep 5 } }; Stop-Job $k; "
+                                                                   "Wait-Job $j",
+    "Wait-Job with the second job stopped by its number": "$j = Start-Job { while (1) { Start-Sleep 5 } }; $k = Start-Job { npm test }; "
+                                                          "Stop-Job 3; Wait-Job $j",
+    "Wait-Job with another job stopped in a pipe": "$j = Start-Job { while (1) { Start-Sleep 5 } }; Get-Job -Name other | Stop-Job; "
+                                                   "Wait-Job $j",
+    "Wait-Job with a job stopped behind a filter": "$j = Start-Job { while (1) { Start-Sleep 5 } }; Get-Job | Where-Object { $_.Name -eq "
+                                                   "'other' } | Stop-Job; Wait-Job $j",
+    "Wait-Job with each job of a list stopped, on a job with a made name": "Start-Job { Start-Sleep 300 } -Name ('a' + 'b'); "
+                                                                           "$h | ForEach-Object { Stop-Job $_ }; Get-Job | Wait-Job",
+    # what Start-Process hands to a shell is read
+    "Wait-Process on a loop of a shell, in brackets": "$p = Start-Process powershell -ArgumentList @('-Command','while($true){Start-Sleep 5}')"
+                                                      " -PassThru; $p | Wait-Process",
+    "Wait-Process on a loop of a shell": "$p = Start-Process powershell -ArgumentList '-Command','while($true){Start-Sleep 5}' -PassThru; "
+                                         "$p | Wait-Process",
+    "Wait-Process on a loop of a shell, by -c": "$p = Start-Process -PassThru -FilePath 'C:\\ps\\pwsh.exe' -WindowStyle Hidden "
+                                                "-ArgumentList @(\n  '-NoProfile'\n  '-c'\n  'while($true){Start-Sleep 5}'\n)\n$p | Wait-Process",
+    "Wait-Process on a loop of a shell, in one text": "$p = Start-Process powershell '-NoProfile -Command \"npm test; Start-Sleep 90\"' "
+                                                      "-PassThru; $p | Wait-Process",
+    "Wait-Process on a loop of a shell, by a splat": "$a = @{ FilePath = 'powershell'; ArgumentList = @('-Command','Start-Sleep 90'); "
+                                                     "PassThru = $true }; $p = Start-Process @a; $p | Wait-Process",
+    "Wait-Process on a sleep of bash": "$p = Start-Process bash -ArgumentList @('-c','sleep 900') -PassThru; $p | Wait-Process",
+    "a sleep behind a shell text that cannot be read": "Start-Process bash -ArgumentList '-c','if then' -PassThru; Start-Sleep 900",
+    "a sleep behind another shell text that cannot be read": "Start-Process powershell '-c','do { npm test }' -Wait; Start-Sleep 900",
+    "Start-Process -Wait on a shell, by a splat": "$a = @{ FilePath = 'powershell'; ArgumentList = '-c','Start-Sleep 90'; Wait = $true }; "
+                                                  "Start-Process @a",
+    "Start-Process -Wait on a shell behind other flags": "Start-Process powershell -WorkingDirectory (Join-Path $d 'x') -WindowStyle Hidden "
+                                                         "-ArgumentList '-c','Start-Sleep 90' -Wait",
+    "Start-Process -Wait before the shell": "Start-Process -Wait powershell '-c','Start-Sleep 90'",
+    "Start-Process -PassThru before the shell": "$p = Start-Process -PassThru powershell '-c','Start-Sleep 90'; $p | Wait-Process",
+    "Start-Process -NoNewWindow before the shell": "Start-Process -Wait -NoNewWindow powershell '-c','Start-Sleep 90'",
+    "Start-Process -LoadUserProfile before the shell": "Start-Process -Wait -LoadUserProfile powershell '-c','Start-Sleep 90'",
+    "Start-Process -UseNewEnvironment before the shell": "Start-Process -Wait -UseNewEnvironment powershell '-c','Start-Sleep 90'",
+    "Start-Process -Wait on a shell, escaped quotes": "Start-Process powershell \"-NoProfile -Command `\"Start-Sleep 90`\"\" -Wait",
+    "Start-Process -Wait on a shell, quotes in quotes": "Start-Process powershell -ArgumentList '-Command','\"Start-Sleep 90\"' -Wait",
+    "Start-Process -Wait on cmd": "Start-Process cmd.exe -ArgumentList '/c timeout /t 90' -Wait",
+    "Start-Process -Wait on a loop of a shell": "Start-Process powershell -ArgumentList '-Command','while($true){Start-Sleep 5}' -Wait",
+    "Wait-Process on wait-marker.ps1 by -File": "$p = Start-Process powershell -ArgumentList '-File','wait-marker.ps1','a.exit','900' "
+                                                "-PassThru; $p | Wait-Process",
 }
 PS_WORK = {
     "a short sleep": "Start-Sleep -Seconds 50; Get-Content a.log",
@@ -419,6 +483,55 @@ PS_WORK = {
     "Wait-Job on a thread job": "Start-ThreadJob { npm test } | Wait-Job",
     "Wait-Job on a helper stopped after a first short wait": "$j = Start-Job { while (1) { Start-Sleep 5 } }; Wait-Job $j -Timeout 10; "
                                                              "Stop-Job $j; Wait-Job $j",
+    # a line break behind a block or a table ends the statement
+    "a phone on the line behind the block of a job": "Start-Job { npm test }\nadb shell uptime\nStart-Sleep 90",
+    "Wait-Job on a helper that is stopped on a line of its own": "$j = Start-Job { while(1){Start-Sleep 5} }\nStop-Job $j\n"
+                                                                 "Wait-Job $j",
+    "Wait-Job on jobs of an if and an else": "$j = if ($a) { Start-Job { npm test } }\nelse { Start-Job { npm ci } }\n$j | Wait-Job",
+    "Wait-Job on a job of a try, with its catch": "try { $j = Start-Job { npm test } }\ncatch { exit 1 }\nWait-Job $j",
+    "Wait-Job behind a pipe on the next line": "Start-Job { npm test }\n| Wait-Job",
+    "a short pipe on the next line": "& { 1..3 }\r\n| ForEach-Object { Start-Sleep 5 }",
+    "a counted do loop with its while on the next line": "$i = 0\ndo { $i++; Start-Sleep 5 }\nwhile ($i -lt 5)",
+    "Wait-Process on its own process, by a table in a table": "$a = @{\n  FilePath = 'npm'\n  Environment = @{ CI = '1' }\n  "
+                                                              "PassThru = $true\n}\n$p = Start-Process @a\n$p | Wait-Process",
+    # Stop-Job ends the jobs it names, no other
+    "Wait-Job on a helper stopped by its name": "Start-Job -Name 'Log Watch' { while (1) { Start-Sleep 5 } }; npm test; "
+                                                "Stop-Job -Name 'log watch'; Wait-Job -Name 'log watch'",
+    "Wait-Job on a helper stopped by a part of its name": "Start-Job { while (1) { Start-Sleep 5 } } -Name watch; npm test; "
+                                                          "Get-Job wat* | Stop-Job; Get-Job | Wait-Job",
+    "Wait-Job on a helper stopped by a letter less": "Start-Job { Start-Sleep 300 } -Name watch; npm test; Stop-Job -Name 'watc?'; "
+                                                     "Get-Job | Wait-Job",
+    "Wait-Job on helpers that are all stopped, by the short flag": "Start-Job { Start-Sleep 300 }; npm test; Get-Job -ea 0 | Stop-Job; "
+                                                                   "Get-Job | Wait-Job",
+    "Wait-Job on a helper stopped by its number": "Start-Job { npm ci }; Start-Job { while (1) { Start-Sleep 5 } }; npm test; "
+                                                  "Stop-Job -Id 3; Get-Job | Wait-Job",
+    "Wait-Job on a helper stopped behind a filter": "Start-Job { while (1) { Start-Sleep 5 } } -Name watch; npm test; Get-Job | Where-Object "
+                                                    "{ $_.Name -eq 'watch' } | Stop-Job; Get-Job | Wait-Job",
+    "Wait-Job on a helper stopped behind a block": "$j = Start-Job { Start-Sleep 300 }; npm test; $j | Where-Object { $_.Id } | Stop-Job; "
+                                                   "Wait-Job $j",
+    "Wait-Job on helpers that are all stopped, quietly": "Start-Job { Start-Sleep 300 }; npm test; $x = Get-Job | Stop-Job -PassThru "
+                                                         "-Confirm:$false -ErrorAction SilentlyContinue; Get-Job | Wait-Job",
+    "Wait-Job on helpers that are all stopped, in brackets": "Start-Job { Start-Sleep 300 }; npm test; Stop-Job -Job (Get-Job); "
+                                                             "Get-Job | Wait-Job",
+    "Wait-Job on helpers that are all stopped, over two lines": "Start-Job { Start-Sleep 300 }; npm test; gjb\n| Stop-Job; Get-Job | Wait-Job",
+    # what Start-Process hands to a shell is read
+    "Wait-Process on a shell that sleeps a little": "$p = Start-Process powershell -ArgumentList @('-Command','npm test; Start-Sleep 5') "
+                                                    "-PassThru; $p | Wait-Process",
+    "Wait-Process with a short timeout on a loop of a shell": "$p = Start-Process powershell -ArgumentList '-Command','while(1){Start-Sleep 5}' "
+                                                              "-PassThru; $p | Wait-Process -Timeout 30",
+    "Wait-Process on a script file of a shell": "$p = Start-Process powershell -ArgumentList @('-File','a.ps1','Start-Sleep 900') -PassThru; "
+                                                "$p | Wait-Process",
+    "Wait-Process on a shell that names a sleep": "$p = Start-Process powershell -ArgumentList '-Command',\"Write-Output 'Start-Sleep 900'\" "
+                                                  "-PassThru; $p | Wait-Process",
+    "Wait-Process on a program that is no shell": "$p = Start-Process npm -ArgumentList '-Command','while(1){Start-Sleep 5}' -PassThru; "
+                                                  "$p | Wait-Process",
+    "Wait-Process on a program with a shell in its arguments": "$p = Start-Process -WorkingDirectory (Join-Path $d 'x') rg -ArgumentList "
+                                                               "'powershell','-c','Start-Sleep 900' -PassThru; $p | Wait-Process",
+    "Wait-Process after -Wait on its own process": "$p = Start-Process npm -PassThru -Wait; Wait-Process -Id $p.Id",
+    "a sleep of a shell counts once": "$p = Start-Process powershell '-c','npm test; Start-Sleep 40' -PassThru -Wait; Wait-Process -Id $p.Id",
+    "Start-Process -Wait on a program whose name ends like a shell": "Start-Process npm.cmd -ArgumentList '/c','sleep 90' -Wait",
+    "a loop of a shell that nobody waits for": "Start-Process powershell -ArgumentList @('-Command','while($true){Start-Sleep 5}') -PassThru",
+    "a loop of a shell started beside the call": "Start-Process powershell -ArgumentList '-Command','while($true){Start-Sleep 5}'",
 }
 
 # The refusal and the pass, each through the hook as the harness runs it.
@@ -568,6 +681,10 @@ for name, command in {"deep brackets": "(" * 3000 + "sleep 90", "an open loop": 
 began = time.time()
 case("PowerShell with 5000 open brackets is given up in time", run("a {" * 5000 + " sleep 1", "PowerShell")[0] == 0
      and time.time() - began < 6, "%.1f s" % (time.time() - began))
+for name, command in (("8000 stops in a pipe", "$a|Stop-Job|" * 8000), ("5000 jobs and stops", "$j=Start-Job {a} -Name b\nGet-Job b*|Stop-Job\n" * 5000)):
+    began = time.time()
+    case("PowerShell with %s is given up in time" % name, run(command + "Start-Sleep 1", "PowerShell")[0] == 0 and time.time() - began < 3,
+         "%.1f s" % (time.time() - began))
 
 # Speed: the hook's own work on a long command, without the start of Python.
 if os.path.isfile(HOOK):
