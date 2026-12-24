@@ -10,12 +10,16 @@ What is refused, in a call of a subagent that is not sent with run_in_background
   several, or a loop, counted at its largest number of rounds;
 - a loop with a sleep and no bound this hook can read: `until [ -f x ]; do sleep 2; done`. A bound is a count (a
   list, seq, a brace range, a counter that the loop raises) or a clock (SECONDS, `date +%s`, Get-Date);
-- a tail -f, Get-Content -Wait, Wait-Process or Wait-Job with no short timeout, and a shell `wait` on the only job of
-  the call when nothing else runs beside it. A `wait` that gathers parallel jobs is work and passes;
+- a tail -f, Get-Content -Wait, Wait-Process or Wait-Job with no short timeout. A `wait` on jobs that the same call
+  started gathers its own work and passes, one job or many, and so do Wait-Job after Start-Job and Wait-Process after
+  Start-Process -PassThru; what those jobs sleep counts, so `sleep 90 & wait` is refused;
+- the kit's wait-marker.sh or wait-marker.ps1 counts like a loop: its seconds, 270 when the call names none;
 - the third short poll of one agent within POLL_WINDOW seconds (600). A poll is a call that sleeps and otherwise only
   looks (cat, tail, grep, ls, date, a process list), or one that sleeps LONG_PAUSE seconds (30) or more. A shorter
   pause beside a command that does something, and any call that runs adb, is no poll: a tap, a pause and a look are
   steps of work.
+The pauses between the tries of real work count in full, as if every try failed: `for i in 1 2 3; do npm ci && break;
+sleep 30; done` holds 90 s and is refused. Retry with pauses that stay under the limit, or detach the loop.
 
 A main session, a seat and a session in a terminal pane are never touched: their waits are the design. A subagent is a
 payload with a non-empty agent_id, or a transcript_path inside a `subagents` folder, as in wait-warm.py; agent_type
@@ -23,8 +27,10 @@ alone is a main session started with --agent.
 
 The command is parsed, not searched. Quoted text, comments, a heredoc that is written to a file and the arguments of
 echo or grep are data, so a text that names a sleep passes. What the call hands to another shell is read as a command:
-bash -c, a heredoc fed to bash, eval, ssh, adb shell, powershell -Command. A job in the background counts for nothing,
-and neither does a script file, whose text the call does not hold: a detached start (detach.ps1, nohup ... &) passes.
+bash -c, a heredoc fed to bash, eval, ssh, adb shell, powershell -Command. A job in the background counts for nothing
+until a `wait` gathers it, and a script file never does, since the call does not hold its text: a detached start
+(detach.ps1, nohup ... &) passes. In PowerShell every program (adb, npm, gradle, ffmpeg, cmd, bash) is read as Bash
+reads it, and a cmdlet that does not only look is work.
 A count that cannot be read (a glob, `$(cat list)`, `while read`) is taken as one round, so a pause between two
 downloads passes. Python and node code that sleeps is not read.
 
@@ -45,6 +51,7 @@ LIMIT, PHONE_LIMIT = 60, 120
 POLL_WINDOW, POLLS = 600, 2  # the polls an agent may send within the window
 LONG_PAUSE = 30  # a call that sleeps this long is a poll whatever else it does
 ENDLESS = float("inf")
+MARKER, MARKER_CEILING = re.compile(r"(?:^|[\\/])wait-marker\.(?:sh|ps1)$", re.I), 270  # the script's own limit
 MAX_STEPS = 20000  # nodes read before the hook gives up and lets the call pass
 
 KEYWORDS = {"do", "done", "then", "elif", "else", "fi", "esac", "}", ";;"}
@@ -474,10 +481,12 @@ class Reader:
     """The seconds a command can wait, with what it learns on the way: variables, functions, jobs, adb and work."""
 
     def __init__(self):
-        self.values, self.functions, self.jobs = {}, {}, []
+        self.values, self.functions = {}, {}
+        self.jobs = []  # (the seconds, what has no end) of each job in the background that no `wait` gathered yet
+        self.strings, self.programs = [], {}  # PowerShell: the quoted texts, and the program a variable names
         self.phone = self.works = False
         self.endless = ""  # what has no end, for the refusal's text
-        self.steps = self.rounds = self.done = 0
+        self.steps = 0
 
     def forever(self, what):
         self.endless = self.endless or what
@@ -496,12 +505,27 @@ class Reader:
         total = 0
         for node, behind in parts:
             if behind:
-                kept, self.endless = self.endless, ""
-                self.jobs += [(self.wait(node), self.done)] * (2 if self.rounds else 1)
-                self.endless, self.works = kept, True
+                self.start(self.wait, node)
             else:
                 total += self.wait(node)
         return total
+
+    def start(self, read, *what):
+        """A job in the background: what it waits counts once it is gathered."""
+        kept, self.endless = self.endless, ""
+        self.jobs.append((read(*what), self.endless))
+        self.endless = kept
+
+    def gather(self, limit=ENDLESS):
+        """The most that a `wait` on the jobs of this call can take beside their work. What it took is not counted
+        again by the next `wait`; what a timeout cut off is."""
+        seconds, what = max(self.jobs, default=(0, ""))
+        if seconds > limit:
+            self.jobs = [(seconds - limit, what)]
+            return limit
+        self.endless = self.endless or what
+        self.jobs = [(0, "")] if self.jobs else []
+        return seconds
 
     def do_pipe(self, parts):
         return max([self.wait(part) for part in parts])
@@ -523,13 +547,6 @@ class Reader:
     def do_branch(self, conditions, branches):
         return sum([self.wait(part) for part in conditions]) + max([self.wait(part) for part in branches] or [0])
 
-    def once(self, body):
-        self.rounds += 1
-        try:
-            return self.wait(body)
-        finally:
-            self.rounds -= 1
-
     def do_for(self, name, words, body):
         items = 0
         literal = []
@@ -541,11 +558,11 @@ class Reader:
             total = 0
             for text in literal:
                 self.values[name] = text
-                total += self.once(body)
+                total += self.wait(body)
             self.values.pop(name, None)
             return total
         self.values.pop(name, None)
-        each = self.once(body)
+        each = self.wait(body)
         return each * max(items, 1) if each else 0
 
     def items(self, word):
@@ -570,7 +587,7 @@ class Reader:
 
     def do_count(self, test, body):
         """for ((i=0; i<14; i++))"""
-        each = self.once(body)
+        each = self.wait(body)
         if not each:
             return 0
         start = re.search(r"([A-Za-z_]\w*)\s*=\s*(-?\d+)", test)
@@ -581,7 +598,7 @@ class Reader:
 
     def do_loop(self, kind, condition, body, test, text):
         before = dict(self.values)
-        each = self.wait(condition) + self.once(body)
+        each = self.wait(condition) + self.wait(body)
         after, self.values = self.values, before
         rounds, seconds = self.bounds(kind, test, text)
         self.values = after
@@ -670,8 +687,8 @@ class Reader:
 
     def nested(self, text, phone_shell=False):
         """The wait of a text that another shell runs: its variables and jobs are its own."""
-        kept = self.values, self.functions, self.jobs, self.rounds
-        self.values, self.functions, self.jobs, self.rounds = dict(self.values), dict(self.functions), [], 0
+        kept = self.values, self.functions, self.jobs
+        self.values, self.functions, self.jobs = dict(self.values), dict(self.functions), []
         try:
             return self.posix(text)
         except Unreadable:
@@ -679,7 +696,7 @@ class Reader:
                 return 0
             raise
         finally:
-            self.values, self.functions, self.jobs, self.rounds = kept
+            self.values, self.functions, self.jobs = kept
 
     def do_simple(self, words, redirects):
         total = 0
@@ -705,6 +722,11 @@ class Reader:
         """The wait of one command from its name and its arguments."""
         name = re.split(r"[\\/]", name)[-1].lower()
         name = name[:-4] if name.endswith(".exe") else name
+        script = next((i for i, part in enumerate(arguments) if not part.startswith("-")), None)
+        if name in SHELLS | {".", "source"} and script is not None and MARKER.search(arguments[script]):
+            return self.marker(arguments[script + 1:])
+        if MARKER.search(name):
+            return self.marker(arguments)
         if name == "timeout":
             if any(re.fullmatch(r"//?t", part, re.I) for part in arguments):  # Windows' own: a sleep
                 return next((float(part) for part in arguments if re.fullmatch(r"\d+", part)), 0)
@@ -740,7 +762,6 @@ class Reader:
             return self.powershell(arguments, stdin)
         if not looks:
             self.works = True
-            self.done += 1
         if name == "sleep":
             return sum(self.duration(part) or self.number(part) or 0 for part in arguments)
         if name == "tail":
@@ -749,7 +770,7 @@ class Reader:
                 return self.forever("a tail -f, which never ends")
             return 0
         if name == "wait":
-            return self.gather(arguments)
+            return self.gather()
         if name == "read":
             limits = [self.duration(after) for part, after in zip(arguments, arguments[1:]) if part == "-t"]
             return limits[0] or 0 if limits and stdin is None else 0
@@ -776,15 +797,14 @@ class Reader:
                 return self.nested(" ".join(arguments[arguments.index("shell") + 1:]), True)
         return 0
 
-    def gather(self, arguments):
-        """The shell's `wait`: it gathers the jobs this call started. With one job and nothing run beside it, the call
-        only waits for that job."""
-        jobs = self.jobs
-        if not arguments:
-            self.jobs = []
-        if len(jobs) == 1 and jobs[0][1] == self.done and not self.rounds:
-            return self.forever("a wait on the only job the call started")
-        return max([wait for wait, _ in jobs] or [0])
+    def marker(self, arguments):
+        """wait-marker.sh <file> [seconds]: a limit that cannot be read is taken as the script's own."""
+        if len(arguments) != 2:
+            return MARKER_CEILING if len(arguments) == 1 else 0  # 0: it prints its usage and ends
+        seconds = self.number(arguments[1])
+        if seconds is None:
+            return MARKER_CEILING if "$" in arguments[1] else 0
+        return max(0, min(seconds, MARKER_CEILING))
 
     @staticmethod
     def duration(text):
@@ -793,7 +813,7 @@ class Reader:
         match = re.fullmatch(r"(\d+(?:\.\d*)?|\.\d+)([smhd]?)", text)
         return float(match.group(1)) * UNITS[match.group(2)] if match else None
 
-    # PowerShell: strings, comments and here-strings are blanked first, then blocks are read by their brackets.
+    # PowerShell: strings, comments and here-strings are taken out first, then blocks are read by their brackets.
 
     def powershell(self, arguments, stdin):
         """The wait of a powershell.exe call: what -Command holds. A script file is not read."""
@@ -804,25 +824,64 @@ class Reader:
                 return self.script(stdin or "")
             if re.fullmatch(r"-c(?:o\w*)?", part):
                 return self.script(" ".join(arguments[i + 1:]))
-            if re.match(r"-(?:f|e(?!x|p))", part) or part.endswith(".ps1"):  # -File, -EncodedCommand
+            if part.startswith("-f") or part.endswith(".ps1"):  # a script file, of which only wait-marker is known
+                script = arguments[i + part.startswith("-f"):]
+                return self.run(script[0], script[1:], None, False) if script else 0
+            if re.match(r"-e(?!x|p)", part):  # -EncodedCommand
                 break
             if not part.startswith("-"):
                 return self.script(" ".join(arguments[i:]))
             i += 2 if re.match(r"-(?:ex|ep|w|v|in|out|cu)", part) else 1
         self.works = True
-        self.done += 1
         return 0
 
     def script(self, text):
-        text = PS_DATA.sub(lambda m: " " if m.group()[0] in "#<" else '""', text)
-        if PS_WORK.search(text):
-            self.works = True
-            self.done += 1
+        """The wait of a PowerShell text. A quoted text becomes "<its place in self.strings>", so no rule reads it."""
+        def taken(match):
+            if match.group()[0] in "#<":
+                return " "
+            self.strings.append(re.sub(r"^@?['\"]|['\"]@?$", "", match.group()))
+            return '"%d"' % (len(self.strings) - 1)
+        text = re.sub(r"`\r?\n", " ", PS_DATA.sub(taken, text))
+        text = re.sub(r"(?<=[;|{(}\n=&])\s+", "", text.strip())  # a command starts right behind its mark
+        for name, value in re.findall(r"\$(\w+)\s*=([^;\n]*)", text):  # $adb = "...\\adb.exe"; & $adb shell
+            found = re.findall(r'"(\d+)"|\bGet-Command\s+([\w.:\\/-]+)', value, re.I)
+            if found:
+                self.programs[name.lower()] = self.strings[int(found[-1][0])] if found[-1][0] else found[-1][1]
         for name, value in re.findall(r"\$(\w+)\s*=\s*(-?\d+)\b", text):
             self.values.setdefault("ps " + name.lower(), value)
         for name, unit, value in re.findall(r"\$(\w+)\s*=[^;\n]*\.Add(Seconds|Minutes|Hours)\(\s*(\d+)\s*\)", text, re.I):
             self.values["ps " + name.lower()] = str(int(value) * {"s": 1, "m": 60, "h": 3600}[unit[0].lower()])
-        return self.block(text)
+        kept, self.jobs = self.jobs, []
+        try:
+            return self.block(text)
+        finally:
+            self.jobs = kept
+
+    def command(self, by, name, rest):
+        """The wait of one command of a PowerShell text: a program is read by run(), a cmdlet is work or a look."""
+        if name[0] in '"$':
+            if not by:
+                return 0  # a value, no command
+            name = self.strings[int(name[1:-1])] if name[0] == '"' else self.programs.get(name[1:].lower(), name)
+        name = re.split(r"[\\/]", name)[-1].lower()
+        if not name or name in PS_KEYWORDS or re.match(r"\d+(?:\.|$)", name):
+            return 0
+        writes = bool(re.search(r">\s*(?![>&\s]|\$null)", rest, re.I))
+        if PS_LOOKS.fullmatch(name) and not writes:
+            return 0
+        arguments = [self.strings[int(part[1:-1])] if part[0] == '"' else
+                     self.values.get("ps " + part[1:].lower(), part) if part[0] == "$" else part
+                     for part in re.findall(r'"\d+"|[^\s"]+', re.sub(r"[\d*]?>>?\s*[^\s>]+", " ", rest))]
+        if re.fullmatch(r"[a-z]+-\w+", name) and name not in LOOKS:
+            self.works = True
+            if name == "start-process":
+                if any(re.search(r"(?:^|[\\/])adb(?:\.exe)?$", part, re.I) for part in arguments):
+                    self.phone = True
+                if "-passthru" in rest.lower():
+                    self.jobs.append((0, ""))
+            return 0
+        return self.run(name, arguments, None, writes)
 
     def block(self, text):
         self.steps += 1
@@ -838,9 +897,20 @@ class Reader:
                 total += self.pause(match.group())
             elif found == "stop":
                 limit = re.search(r"-Timeout\S*\s+(\d+)", match.group(), re.I)
-                total += int(limit.group(1)) if limit else self.forever("a wait on a job or a file that may never end")
+                if self.jobs and re.match(r"Wait-|Receive-", match.group(), re.I):
+                    total += self.gather(int(limit.group(1)) if limit else ENDLESS)
+                else:
+                    total += int(limit.group(1)) if limit else self.forever(
+                        "a wait on a job or a file that may never end")
+            elif found == "run":
+                if re.search(r"\s-[\w-]+=$", text[max(0, match.start() - 60):match.start()]):
+                    continue  # --query-gpu=memory.used: the value of a flag, no command
+                rest = re.compile(r"[^;|{})\n]*").match(text, i).group()
+                total += self.command(match.group("by"), match.group("name"), rest)
             elif found == "job":
-                i = closing(text, i, "{", "}") + 1
+                end = closing(text, i, "{", "}")
+                self.start(self.block, text[i:end])
+                i = end + 1
             elif found == "do":
                 end = closing(text, i, "{", "}")
                 after = re.compile(r"\s*(?:while|until)\s*\(", re.I).match(text, end + 1)
@@ -862,7 +932,7 @@ class Reader:
                 end = closing(text, opened.end(), "{", "}")
                 body, head = text[opened.end():end], text[i:last]
                 if match.group().lower().startswith("foreach"):
-                    total += self.block(body) * self.span(head)
+                    total += self.block(head) + self.block(body) * self.span(head)
                 else:
                     total += self.repeat(body, head)
                 i = end + 1
@@ -880,7 +950,7 @@ class Reader:
         return abs(int(spread.group(2)) - int(spread.group(1))) + 1 if spread else 1
 
     def repeat(self, body, test):
-        each = self.block(body)
+        each = self.block(test) + self.block(body)
         if not each:
             return 0
         rounds = seconds = ENDLESS
@@ -911,15 +981,21 @@ class Reader:
 
 PS_DATA = re.compile(r"@'[ \t]*\r?\n[\s\S]*?\n'@|@\"[ \t]*\r?\n[\s\S]*?\n\"@|<#[\s\S]*?#>|(?<![\w`$])#[^\n]*"
                      r"|'(?:[^']|'')*'|\"(?:[^\"`]|`[\s\S]|\"\")*\"")
-PS_START = r"(?:(?<=[;|{(}\n=&])|^)\s*"
+PS_START = r"(?:(?<=[;|{(}\n=&])|^)"
 PS_NEXT = re.compile(
     PS_START + r"(?P<sleep>(?:Start-Sleep|sleep)\s[^;|})\n]*)"
     r"|(?P<stop>\bWait-(?:Process|Job)\b[^;|})\n]*|\b(?:Get-Content|gc|cat|type|Receive-Job)\b[^;|})\n]*\s-Wait\b)"
     r"|(?P<job>\bStart-(?:Thread)?Job\b[^{;\n]*\{)|(?P<do>\bdo\s*\{)"
     r"|(?P<each>(?:\bForEach-Object|\bforeach|%)\s*(?:-Process\s*)?\{)"
-    r"|(?P<loop>\b(?:while|for|foreach)\s*\()", re.I)
-PS_WORK = re.compile(r"\b(?:New|Set|Remove|Copy|Move|Add|Rename|Export|Invoke|Stop|Start(?!-Sleep))-\w+|\bOut-File\b"
-                     r"|(?:^|[;|{(\n]\s*)&|\.(?:exe|py|ps1|sh)\b|(?:^|[;|{(\n])\s*(?:python|node|git)\b", re.I)
+    r"|(?P<loop>\b(?:while|for|foreach)\s*\()"
+    r"|" + PS_START + r"(?P<run>(?P<by>&\s*|\.\s+)?"
+    r"(?P<name>\"\d+\"|\$?(?:\.{0,2}[\\/])?[\w~][\w~:.\\/-]*)(?![\w~:.\\/-]|\s*=))", re.I)
+PS_KEYWORDS = set("if else elseif while for foreach do until switch try catch finally trap throw return function "
+                  "filter param begin process end in break continue exit using class".split())
+PS_LOOKS = re.compile(  # the cmdlets and aliases that change nothing; the rest is work
+    r"(?:get|select|where|foreach|sort|measure|format|test|write|group|compare|convertfrom|convertto|resolve|split|join"
+    r"|wait|receive)-\w+|out-(?:string|null|host|default)|(?:set|push|pop)-location|start-sleep|clear-host|gc|gci|gi|gp"
+    r"|gps|gsv|gjb|dir|select|where|measure|ft|fl|fw|group|sls|compare|write|chdir|sl|cls|clear|rvpa|h|history")
 
 
 def judge(command, tool):
@@ -984,13 +1060,15 @@ def detached():
     return "nohup sh -c '<command>; echo $? > <exit file>' > <log> 2>&1 < /dev/null &"
 
 
-def refusal(what):
+def refusal(what, kind):
     return (
         "Refused: a subagent does not wait, and this call holds %s. Nothing in it ran: send its other commands without "
-        "the wait. Start the job detached if it does not run yet: %s. Then write your state (what is done, what comes next, the exit file) to your state file and end your turn now: "
-        "give the exit file's full path and the time it should finish. A shell of the main session waits for that file "
-        "and you are resumed. Do not send the wait again in another form. Allowed: %d s of sleep in all for an app or a "
-        "page that loads, %d s in a call that runs adb." % (what, detached(), LIMIT, PHONE_LIMIT))
+        "the wait. %sStart the job detached if it does not run yet: %s. Then write your state (what is done, what comes "
+        "next, the exit file) to your state file and end your turn now: give the exit file's full path and the time it "
+        "should finish. A shell of the main session waits for that file and you are resumed. Do not send the wait again "
+        "in another form. Allowed: %d s of sleep in all for an app or a page that loads, %d s in a call that runs adb, "
+        "and two short polls in ten minutes." % (
+            what, "Send the look without the sleep. " if kind == "poll" else "", detached(), LIMIT, PHONE_LIMIT))
 
 
 def log(data, agent, kind, seconds, command):
@@ -1028,7 +1106,7 @@ def main():
     except OSError:
         pass
     sys.stdout.write(json.dumps({"hookSpecificOutput": {
-        "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": refusal(what)}}))
+        "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": refusal(what, kind)}}))
 
 
 if __name__ == "__main__":

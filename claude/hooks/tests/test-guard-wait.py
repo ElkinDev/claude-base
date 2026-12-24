@@ -157,9 +157,26 @@ WAITS = {
     "tail --follow": "tail --follow=name a.log",
     "tail on a pid": "tail --pid=4711 -f /dev/null",
     "tail -f under a long timeout": "timeout 150 tail -f a.log",
-    "wait on the one job it started": "bash render.sh > a.log 2>&1 & wait; cat a.log",
-    "wait on a pid": "python render.py > a.log 2>&1 &\nP=$!; wait $P; echo $?",
     "wait on a sleep in the background": "sleep 90 & wait",
+    "wait on a sleep beside a job that works": "python render.py > a.log 2>&1 & sleep 90 & wait",
+    "two waits in turn, 70 s in all": "( sleep 35; a.sh ) & wait; ( sleep 35; b.sh ) & wait",
+    "wait on two sleeps of a job": "( sleep 40; cat a.log; sleep 40 ) & cat a.js; wait",
+    "wait on a loop in the background": "( until [ -f a.exit ]; do sleep 5; done ) & cat a.js; wait",
+    "wait-marker with a limit over 60 s": "sh $HOME/.claude/tools/wait-marker.sh a.exit 61; cat a.exit",
+    "wait-marker with its own limit of 270 s": 'bash "$HOME/.claude/tools/wait-marker.sh" a.exit',
+    "wait-marker with a limit over its own": "~/.claude/tools/wait-marker.sh a.exit 9999",
+    "wait-marker under a flag of the shell": "sh -x C:/kit/tools/wait-marker.sh a.exit 240 2>&1 | tail -1",
+    "wait-marker with a limit in a variable": "N=240; sh wait-marker.sh a.exit $N",
+    "wait-marker with a limit nobody can read": "sh wait-marker.sh a.exit $N",
+    "wait-marker in a loop": "for i in 1 2 3; do sh wait-marker.sh a.exit 30 && break; done",
+    "wait-marker until the file is there": "until sh wait-marker.sh a.exit 50; do :; done",
+    "wait-marker in bash -c": "bash -c 'sh wait-marker.sh a.exit 240'",
+    "wait-marker sourced": ". C:/kit/tools/wait-marker.sh a.exit 240",
+    "a wait in PowerShell on no job of its own": "python a.py & powershell -Command 'Get-Job | Wait-Job'",
+    "wait-marker in the background and a wait on it": "sh wait-marker.sh a.exit 240 & wait",
+    "wait-marker.ps1 from Bash": "powershell -NoProfile -ExecutionPolicy Bypass -File C:/kit/tools/wait-marker.ps1 a.exit 240",
+    "wait-marker.ps1 from Bash by -Command": "powershell -Command '& C:/kit/tools/wait-marker.ps1 a.exit 240'",
+    "a pause between tries of real work": "for i in 1 2 3; do npm ci && break; sleep 30; done",
     "a Windows timeout": "cmd //c timeout /t 90 /nobreak",
     "a Windows timeout as a word": "timeout.exe /t 90",
     "PowerShell from Bash": 'powershell -NoProfile -Command "Start-Sleep -Seconds 90; Get-Content a.log"',
@@ -171,6 +188,12 @@ WAITS = {
 }
 WORK = {
     "no sleep": "ls -la; git status",
+    "wait-marker with 60 s": "sh $HOME/.claude/tools/wait-marker.sh a.exit 60; cat a.exit",
+    "wait-marker with 100 s and adb": "adb shell am start -n a/b; sh wait-marker.sh a.exit 100",
+    "wait-marker under a short timeout": "timeout 50 sh wait-marker.sh a.exit",
+    "wait-marker that is only read": "cat wait-marker.sh; grep -n 270 wait-marker.sh wait-marker.ps1; cp wait-marker.sh b",
+    "wait-marker with a word for its limit, which ends at once": "sh wait-marker.sh a.exit soon",
+    "wait-marker in a detached job": "nohup sh wait-marker.sh a.exit 240 > a.log 2>&1 < /dev/null &",
     "60 s in one sleep": "sleep 60; cat a.log",
     "60 s in all": "for i in $(seq 1 12); do sleep 5; [ -f a.exit ] && break; done",
     "a bounded until loop": "n=0; until [ -f a.exit ] || [ $n -ge 12 ]; do sleep 5; n=$((n+1)); done; cat a.exit",
@@ -209,6 +232,15 @@ WORK = {
     "a pause over lines": "while read -r u; do curl -sO $u; sleep 2; done < urls.txt",
     "parallel jobs": "for f in *.png; do convert $f $f.jpg & done; wait",
     "two jobs by pid": "a.sh & A=$!; b.sh & B=$!; wait $A; wait $B",
+    "wait on the one job it started": "bash render.sh > a.log 2>&1 & wait; cat a.log",
+    "two waits in turn, 55 s in all": "( node a.js; sleep 35 ) & wait; ( node b.js; sleep 20 ) & wait",
+    "two jobs by pid, one with a pause": "a.sh & A=$!; ( sleep 35; b.sh ) & B=$!; wait $A; wait $B",
+    "wait on a pid": "python render.py > a.log 2>&1 &\nP=$!; wait $P; echo $?",
+    "wait on a test while the source is read": "node t.js > t.log 2>&1 & cat a.js; wait; cat t.log",
+    "wait on a build while the source is searched": "npm run build > b.log 2>&1 & sed -n 1,80p a.js; grep -n use b.js | "
+                                                    "cut -c1-80; wait $!; tail -5 b.log",
+    "wait on a job with a short pause of its own": "( node server.js & sleep 5; curl -s localhost:3000 ) & cat a.js; wait",
+    "PowerShell from Bash that runs adb": "powershell -NoProfile -Command 'adb shell input tap 5 5; Start-Sleep 90'",
     "wait inside a word": "gh pr checks 12 --wait-for x; python wait.py; npm run wait",
     "xargs": "seq 1 9 | xargs -P4 -I{} python job.py {}",
     "an unclosed quote": "echo 'sleep 600",
@@ -231,6 +263,25 @@ PS_WAITS = {
     "Get-Content -Wait": "Get-Content a.log -Wait -Tail 5",
     "Wait-Process": "Wait-Process -Id 4711",
     "Wait-Job": "Get-Job | Wait-Job",
+    "Wait-Job on a job that sleeps": "$j = Start-Job { Start-Sleep 90 }; Get-Content a.js; $j | Wait-Job",
+    "wait-marker.ps1": "& \"$HOME\\.claude\\tools\\wait-marker.ps1\" a.exit 240 2>&1; Get-Content a.exit",
+    "wait-marker.ps1 with its own limit": "C:\\kit\\tools\\wait-marker.ps1 a.exit 2>$null",
+    "wait-marker.ps1 by -File": "powershell -NoProfile -File C:\\kit\\tools\\wait-marker.ps1 a.exit 240",
+    "wait-marker.ps1 with a limit in a variable": "$n = 240; .\\wait-marker.ps1 a.exit $n",
+    "wait-marker.sh from PowerShell": "bash C:/kit/tools/wait-marker.sh a.exit 240",
+    "Wait-Job twice on a job that sleeps": "$j = Start-Job { Start-Sleep 90 }; Wait-Job $j -Timeout 50; Wait-Job $j -Timeout 50",
+    "Wait-Process on a process of another call": "Start-Process notepad; Wait-Process -Id 4711",
+    "a phone round over 120 s": "foreach ($i in 1..13) { adb shell uptime; Start-Sleep 10 }",
+    "an unbounded loop with adb": "do { Start-Sleep 2 } until ((adb shell getprop sys.boot_completed) -eq '1')",
+    "adb in a word that is only text": "Write-Output adb; Start-Sleep 90",
+    "adb in a string": "'adb shell uptime'; Start-Sleep 90",
+    "adb in the name of a file": "Get-Content adb.log; Start-Sleep 90",
+    "adb as a value": "'adb'; Start-Sleep 90",
+    "adb in a comment": "# adb shell uptime\nStart-Sleep 90",
+    "a sleep on the phone": "adb shell 'sleep 150; uptime'",
+    "a sleep in bash -c": "bash -c 'sleep 90; cat a.exit'",
+    "a sleep in a loop's condition": "foreach ($i in 1..3) { while ($(Start-Sleep 30; $n -lt 1)) { $n++ } }",
+    "a Windows timeout": "cmd /c timeout /t 90 /nobreak",
 }
 PS_WORK = {
     "a short sleep": "Start-Sleep -Seconds 50; Get-Content a.log",
@@ -243,6 +294,27 @@ PS_WORK = {
     "a detached job": "& C:\\kit\\tools\\detach.ps1 -Command 'sleep 600; echo $? > a.exit' -Log /c/work/a.log",
     "Wait-Process with a short timeout": "Wait-Process -Id 4711 -Timeout 30",
     "a job": "Start-Job { while ($true) { Start-Sleep 60 } }",
+    "Wait-Job on its own job": "$j = Start-Job { npm test }; Get-Content a.js; $j | Wait-Job | Receive-Job",
+    "Receive-Job -Wait on its own job": "$j = Start-Job -ScriptBlock { npm test }; Receive-Job $j -Wait",
+    "Wait-Job on its own job with a long timeout": "Start-Job { npm test }; Get-Job | Wait-Job -Timeout 300",
+    "Wait-Process on its own process": "$p = Start-Process npm -ArgumentList 'test' -PassThru; Wait-Process -Id $p.Id",
+    "wait-marker.ps1 with 60 s": "& C:\\kit\\tools\\wait-marker.ps1 a.exit 60 2>&1; Get-Content a.exit",
+    "wait-marker.ps1 with a short limit in a variable": "$n = 30; .\\wait-marker.ps1 a.exit $n",
+    "Wait-Job with a short timeout on a job that sleeps": "Start-Job { Start-Sleep 90 }; Get-Job | Wait-Job -Timeout 30",
+    "two Wait-Job on jobs of its own": "$j = Start-Job { Start-Sleep 50 }; $k = Start-Job { npm test }; Wait-Job $j; "
+                                       "Wait-Job $k",
+    "a phone in the list of a loop": "foreach ($d in (adb devices)) { Get-Date }; Start-Sleep 90",
+    "a phone step and 90 s": "adb shell input tap 5 5; Start-Sleep 90",
+    "a phone round under 120 s": "foreach ($i in 1..11) { adb shell uptime; Start-Sleep 10 }",
+    "a phone in a loop's condition": "for ($i = 0; $i -lt 20 -and (adb shell getprop a) -ne '1'; $i++) { Start-Sleep 5 }",
+    "a phone in an assignment": "$o = adb devices; Start-Sleep 90; $o",
+    "a phone by a path": "C:\\sdk\\platform-tools\\adb.exe shell uptime; Start-Sleep 90",
+    "a phone by a quoted path": "& 'C:\\Program Files\\sdk\\adb.exe' shell uptime; Start-Sleep 90",
+    "a phone by a path under a variable": "& $env:SDK\\platform-tools\\adb.exe shell uptime; Start-Sleep 90",
+    "a phone by a variable": "$adb = \"$env:SDK\\adb.exe\"\n& $adb -s 0123 shell uptime\nStart-Sleep 90",
+    "a phone by a joined path": "$adb = Join-Path $env:SDK 'platform-tools\\adb.exe'; & $adb shell uptime; Start-Sleep 90",
+    "a phone by its command": "$adb = (Get-Command adb).Source; & $adb shell uptime; Start-Sleep 90",
+    "a phone by Start-Process": "Start-Process adb -ArgumentList 'shell uptime' -Wait; Start-Sleep 90",
 }
 
 # The refusal and the pass, each through the hook as the harness runs it.
@@ -262,7 +334,10 @@ text = reason(run("sleep 90")[1])
 case("the text names the wait, the detached start, the state and exit files and the turn's end",
      all(word in text for word in ("90 s", "Nothing in it ran", "detach", "exit file", "state", "end your turn", "time it should finish")),
      text)
+case("the text names the limits: the sleep, the phone's and the polls",
+     all(word in text for word in ("60 s of sleep", "120 s in a call that runs adb", "two short polls in ten minutes")), text)
 case("the text is short", 0 < len(text) < 1000, str(len(text)))
+case("a wait on a job says what the job waits on", "tail -f" in reason(run("tail -f a.log & cat a.js; wait")[1]))
 kit = os.path.join(TMP, "kit home")
 os.makedirs(os.path.join(kit, "hooks"))
 os.makedirs(os.path.join(kit, "tools"))
@@ -290,6 +365,14 @@ look = "sleep 30; tail -2 a.log"
 first, second, third = (run(look, agent="poller") for _ in range(3))
 case("two short polls pass and the third is refused", first == second == (0, "") and "third" in reason(third[1]),
      str((first, second, third)))
+text = reason(third[1])
+text = reason(run("tail -f a.log > b.log & until [ -f a.exit ]; do sleep 2; done")[1])
+said = reason(run("sh wait-marker.sh a.exit 9999")[1])
+case("a wait-marker never counts more than the 270 s it waits at most", "up to 270 s" in said, said)
+case("a job that nobody waits on is not what the text names", "a loop with a sleep and no bound" in text, text)
+text = reason(third[1])
+case("the text of a third poll names the poll limit and the look without the sleep",
+     "two short polls in ten minutes" in text and "Send the look without the sleep" in text and len(text) < 1000, text)
 case("the fourth is refused too", reason(run("sleep 5; cat a.exit", agent="poller")[1]))
 case("another agent's first poll passes", run(look, agent="other") == (0, ""))
 case("a call that does not sleep passes after three polls", run("tail -2 a.log", agent="poller") == (0, ""))
@@ -306,6 +389,32 @@ pause = [run("python go.py; sleep 29; tail -2 go.log", agent="pause") for _ in r
 case("a pause under 30 s beside work is no poll", pause == [(0, "")] * 3, str(pause))
 ps = [run("Start-Sleep 20; Get-Content a.log -Tail 3", "PowerShell", agent="pspoll") for _ in range(3)]
 case("PowerShell polls count too", ps[:2] == [(0, "")] * 2 and reason(ps[2][1]), str(ps))
+behind = [run("sleep 20 & wait; tail -1 a.log", agent="behind") for _ in range(3)]
+case("a sleep in the background and a wait on it is a poll", behind[:2] == [(0, "")] * 2 and "third" in reason(behind[2][1]),
+     str(behind))
+marked = [run("sh wait-marker.sh a.exit 20; cat a.exit", agent="marked") for _ in range(3)]
+case("a short wait-marker is a poll", marked[:2] == [(0, "")] * 2 and "third" in reason(marked[2][1]), str(marked))
+gathered = [run("node t.js > t.log 2>&1 & sleep 3; cat a.js; wait; cat t.log", agent="gathered") for _ in range(4)]
+case("a wait on the call's own work is never a poll", gathered == [(0, "")] * 4, str(gathered))
+for number, step in enumerate((
+        "adb shell input tap 5 5; Start-Sleep 3; adb exec-out screencap -p > s.png", "npm run build; Start-Sleep 3; Get-Content b.log",
+        "npx vitest run\nStart-Sleep 3\nGet-Content b.log", "gradle assembleDebug; Start-Sleep 3; Get-Content b.log",
+        ".\\gradlew.bat assembleDebug; Start-Sleep 3; Get-Content b.log", "ffmpeg -i a.mp4 b.mp4; Start-Sleep 3; ls b.mp4",
+        "dotnet build; Start-Sleep 3; Get-Content b.log", "$o = pytest -q; Start-Sleep 3; $o",
+        "if (Test-Path a.js) { cargo test }; Start-Sleep 3; Get-Content b.log", "Get-Process > p.txt; Start-Sleep 3; gc p.txt",
+        "& $tool --build; Start-Sleep 3; Get-Content b.log", "7z x a.zip; Start-Sleep 3; ls a")):
+    for tool, command in (("PowerShell", step), ("Bash", "powershell -NoProfile -Command '%s'" % step)):
+        said = [run(command, tool, agent="%s step %d" % (tool, number)) for _ in range(3)]
+        case("%s: a step with a pause is never a poll: %s" % (tool, " ".join(step.split())[:24]), said == [(0, "")] * 3, str(said))
+for number, look_at in enumerate((
+        "Set-Location C:\\work; Start-Sleep 20; Get-Content a.py -Tail 3", "Start-Sleep 20; nvidia-smi.exe",
+        "Start-Sleep 20; nvidia-smi --query-gpu=memory.used,utilization.gpu --format=csv,noheader",
+        "Start-Sleep 20; Get-ChildItem out | Sort-Object Length | Select-Object -Last 3 | Format-Table Name, @{n='s';e={$_.Length}}",
+        "Start-Sleep 20; if ((Get-Process -Id 4711 2>$null).Count -gt 0) { Write-Output 'npm runs' } else { 'gone' }",
+        "$n = 5; Start-Sleep `\n  -Seconds 20; Get-Content a.log `\n  -Tail $n")):
+    said = [run(look_at, "PowerShell", agent="look %d" % number) for _ in range(3)]
+    case("PowerShell: a pause and a look is a poll: %s" % " ".join(look_at.split())[:44], said[:2] == [(0, "")] * 2 and "third" in reason(said[2][1]),
+         str(said))
 mixed = [run(c, agent="mixed") for c in ("sleep 90", "sleep 90", "sleep 20; date", "sleep 20; date")]
 case("a refused call is not one of the three", [bool(reason(o)) for _, o in mixed] == [True, True, False, False])
 for name in os.listdir(STATE) if os.path.isdir(STATE) else []:
