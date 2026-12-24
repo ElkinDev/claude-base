@@ -2,8 +2,8 @@
 
 A subagent that sits in a waiting loop holds its context open and pays for it on every poll, while a shell of the main
 session waits for the same exit file at no cost. inflight.py names such an agent after the fact; this hook refuses the
-call itself. On the day before it was written 115 subagents of one session sent 2586 shell calls, and more than one in
-five of them waited for over a minute.
+call itself. On the day before it was written 115 subagents of one session sent 2586 shell calls, and it refuses 376 of
+them, one in seven.
 
 What is refused, in a call of a subagent that is not sent with run_in_background:
 - a call whose sleeps can add up to more than LIMIT seconds (60), or PHONE_LIMIT (120) when it runs adb: one sleep,
