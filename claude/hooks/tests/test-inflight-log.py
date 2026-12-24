@@ -676,6 +676,58 @@ class InflightWaitReviewTest(WaitingWatchCase):
                 self.agent([tool_call(command, ago) for command, ago in zip(commands, (30, 16, 1))])
                 self.assertIn("has waited 30 min (last 3 calls only wait or poll)", self.blocked())
 
+    def test_builds_and_tools_with_a_sleep_are_work(self):
+        def nine(command):
+            self.again()
+            self.spawn()
+            self.agent([tool_call(command % (name * 3), 18 - 2 * at) for at, name in enumerate("abcdefghi")])
+
+        for work in ("pytest tests/%s; sleep 5", "python -m pytest tests/%s; sleep 5", "go build ./%s; sleep 5",
+                     "mvn -pl %s install; sleep 5", "./mvnw -pl %s install; sleep 5", "npm run %s; sleep 5",
+                     "cargo build -p %s; sleep 5", "pip install %s; sleep 5", "python -m pip install %s; sleep 5",
+                     "curl -o %s.zip http://x/a; sleep 5", "curl -sLo %s.zip http://x/a; sleep 5",
+                     "curl --output %s.zip http://x/a; sleep 5", "mkdir -p out/%s; sleep 5",
+                     "blender -b %s.blend -a; sleep 5", "'C:/Program Files/Blender/blender.exe' -b %s.blend; sleep 5",
+                     "ffmpeg -i %s.mp4 out.gif; sleep 5", "/c/tools/ffmpeg.exe -i %s.mp4 out.gif; sleep 5",
+                     "python tools/render.py %s; sleep 5", "python await/render.py %s; sleep 5"):
+            with self.subTest(work=work):
+                nine(work)
+                self.assertIsNone(self.stop())
+        # A look at a server, a script that is itself the wait, and the names of the tools as words do no work.
+        for wait in ("curl -s -o /dev/null http://x/%s; sleep 5", "curl -s http://x/%s; sleep 5",
+                     "python tools/wait_for.py %s; sleep 5", "grep ffmpeg %s.log; sleep 5", "pip list %s; sleep 5"):
+            with self.subTest(wait=wait):
+                nine(wait)
+                self.assertIn("has waited 18 min (last 9 calls only wait or poll)", self.blocked())
+
+    def test_a_second_read_from_the_start_keeps_the_notice_caps(self):
+        def new_head():
+            """The transcript written again with another first line: the hook reads all of it once more."""
+            with open(self.parent, encoding="utf-8") as handle:
+                old = handle.read()
+            with open(self.parent, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(compact({"type": "summary", "summary": str(len(old)) + "x" * 5000}) + old)
+
+        stopped = tool_result(200, "Successfully stopped task: %s (poller)" % WAITING_ID)
+        for name, records in {"launched": [], "stopped and resumed": [stopped, resume(150)]}.items():
+            with self.subTest(name):
+                self.again()
+                self.spawn(minutes_ago=300)
+                self.append(self.parent, records)
+                self.polls(40, 30, 1)
+                self.blocked()
+                new_head()
+                self.assertIsNone(self.stop(), "named again at once")
+                self.assertEqual({WAITING_ID: 1}, self.read_state()["blocks"])
+                refused = 1
+                for _ in range(4):
+                    state = self.read_state()
+                    state["reported"] = {key: value - 31 * 60 for key, value in state["reported"].items()}
+                    self.write_state(state)
+                    new_head()
+                    refused += bool(self.stop())
+                self.assertEqual(3, refused)
+
     def test_resumed_agent_is_watched_from_its_resume(self):
         with open(os.path.join(self.subagents, "agent-%s.meta.json" % WAITING_ID), "w", encoding="utf-8") as handle:
             json.dump({"agentType": "bench", "description": "poller"}, handle)
@@ -720,6 +772,9 @@ class InflightWaitReviewTest(WaitingWatchCase):
             self.polls(95, 41)
             self.append(self.parent, [notification(40, OWN_WORK)])
             self.blocked()
+            state = self.read_state()
+            state["reported"] = {WAITING_ID: time.time() - 20 * 60}  # named 20 minutes ago, resumed 16 minutes ago
+            self.write_state(state)
             self.append(self.parent, [resume(16)])
             self.assertIn("has waited 16 min (idle transcript)", self.blocked())
             self.assertEqual({}, self.read_state()["bg"])

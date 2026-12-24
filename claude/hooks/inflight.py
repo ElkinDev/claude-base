@@ -84,16 +84,22 @@ FILTER_WORD_RE = re.compile(
 STATUS_FILE_RE = re.compile(r"\.(?:exit|log|pid)\d*(?!\w)", re.I)
 SUBSHELL_RE = re.compile(r"\$\(([^()]*)\)")
 QUIET_RE = re.compile(r"\d?>\s*(?:/dev/null|\$null|&\d)")
-# What a wait command does beside waiting: it writes, builds, or runs a script (one asked for its --status only reads).
+# What a wait command does beside waiting: it writes, builds, runs a tool, or runs a script. A script asked for its
+# --status only reads, one with wait, poll or watch in its name is the wait itself, and curl -o /dev/null only looks.
 WORK_RE = re.compile(
     r">|\bdetach\.ps1|" + CMD_POS + r"(?:(?:timeout\s+\S+|nohup|setsid|&|\w+=\S*)\s+)*(?:"
     r"(?:rm|mv|cp|tee|Set-Content|Add-Content|Out-File|Tee-Object|Remove-Item|Move-Item|Copy-Item|Start-Process"
-    r"|make|cargo|dotnet|npm|npx|\S*gradlew?)(?=\s|$)"
+    r"|mkdir|make|cargo|dotnet|npm|npx|\S*gradlew?)(?=\s|$)"
+    r"|(?:[\"'][^\"'\n]*[\\/]|\S*[\\/])?(?:mvnw?|blender|ffmpeg)(?:\.exe)?(?=[\"']?(?:\s|$))"
+    r"|(?:(?:python|py)[\d.]*(?:\.exe)?\s+(?:-\S+\s+)+)?(?:pytest(?=\s|$)|pip3?\s+install\b)"
+    r"|go\s+(?:build|install|run|test)(?=\s|$)"
+    r"|curl\s(?:[^;|&\n]*\s)?-(?:[a-zA-Z]*o|-output(?=[\s=]))(?!\s*/dev/null)"
     r"|" + SORT_OUT + r"|(?:sed|perl)\s(?:[^;|&\n]*\s)?-(?:[a-zA-Z]*i|-in-place)"
     r"|git\s(?:[^;|&\n]*\s)?(?:add|commit|push|pull|fetch|merge|rebase|reset|checkout|switch|restore|stash|tag"
     r"|cherry-pick|worktree)(?=\s|$)"
-    r"|(?:(?:python|py|node|bash|sh|powershell|pwsh)[\d.]*(?:\.exe)?\s[^;|&\n]*?)?"
-    r"[^\s;|&]+\.(?:py|sh|ps1|js|mjs|bat|cmd)(?![\w.])(?![^;|&\n]*\s--status\b))", re.I)
+    r"|(?:(?:python|py|node|bash|sh|powershell|pwsh)[\d.]*(?:\.exe)?\s(?:[^;|&\n]*?[\s\"'])?)?"
+    r"(?:[^\s;|&]*[\\/])?(?![\w.-]*(?:wait|poll|watch))[^\s;|&\\/]+\.(?:py|sh|ps1|js|mjs|bat|cmd)(?![\w.])"
+    r"(?![^;|&\n]*\s--status\b))", re.I)
 
 
 def log_path():
@@ -468,8 +474,10 @@ def main():
         wait = wait_minutes()
         sub_dir = os.path.join(os.path.dirname(path), sid, "subagents")
         head = head_digest(path)
-        if os.path.getsize(path) < offset or state.get("head") != head:
-            live, offset, meta, waits = {}, 0, {}, {}  # truncated or rewritten in place
+        again = os.path.getsize(path) < offset or state.get("head") != head  # truncated or rewritten in place
+        if again:
+            live, offset, meta, waits = {}, 0, {}, {}
+        named = dict(reported), dict(blocks)
         offset, text = read_new(path, offset)
         for line in text.split("\n"):
             if line.startswith('{"type":"api-request') or not any(mark in line for mark in MARKS):
@@ -478,6 +486,10 @@ def main():
                 read_record(json.loads(line), sub_dir, now, live, meta, waits, (reported, blocks))
             except Exception:
                 continue  # one record that cannot be read never hides the others
+        # Read once more, an old start or stop cleared the caps: an agent named since its last start keeps them.
+        for aid in set(live) | set(waits) if again else ():
+            if named[0].get(aid, 0) > (meta.get(aid) or {}).get("t0", 0):
+                reported[aid], blocks[aid] = named[0][aid], named[1].get(aid, 0)
         waits = {aid: info for aid, info in waits.items() if now - info["t"] < NOTE_MAX_AGE}
         waiting = find_waiting(live, meta, waits, sub_dir, now, wait) if wait else []
         meta = {aid: entry for aid, entry in meta.items() if aid in live}
