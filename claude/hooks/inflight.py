@@ -9,13 +9,18 @@ State per session in hooks/inflight-state/<session_id>.json: the byte offset alr
 head (a rewrite in place resets the state) and the live set, so a turn end reads only the new bytes of its transcript.
 Same rules as scripts/agents-in-flight.py: a spawn is a tool result with status async_launched (agentId,
 description); an end is a task-notification with a terminal status, or a TaskStop result naming the id; an end
-already queued for delivery counts as an end at the turn end. State files untouched for seven days are pruned.
+already queued for delivery counts as an end at the turn end. One end more, which that script does not read: a
+TaskStop that answers there is no task with the id. State files untouched for seven days are pruned.
 
 Waiting watch: an agent that only waits holds a context open and pays for it, and nothing in the parent session
 shows it. A live agent older than WAIT_MIN minutes is read from the tail of its own transcript and counts as
-waiting when its last three tool calls only wait or poll and the first of them is older than WAIT_MIN, or when
-its newest entry is older than WAIT_MIN with no tool call still running. An agent whose task-notification says it
-waits on its own background work or on a shell counts too, live or not, once that notification is WAIT_MIN old. An
+waiting when it ends in a run of three or more tool calls that only wait or poll and the first of that run is older
+than WAIT_MIN, or when its newest entry is older than WAIT_MIN with no tool call still running. The run is measured
+whole because an agent sends its polls in bursts, three in one message and the next three when those return, and
+the last three are then always young. A read of an exit, log or pid file or of the process list between two waits
+belongs to the waiting and does not break the run; any other call does. An agent whose task-notification says it
+waits on its own background work or on a shell counts too, live or not, once that notification is WAIT_MIN old, and
+until a later one with a terminal status, wherever in a record it stands, or a TaskStop says that it ended. An
 agent whose transcript has been silent for more than a day died with no end record and is not named. A
 waiting agent gets one WAITING row in the log, which agents-in-flight.py skips, and the turn end is refused with
 {"decision": "block", "reason": ...}, at most once per REPORT_GAP_MIN minutes and MAX_BLOCKS times per agent. A
@@ -24,7 +29,8 @@ idle-floor.py and idle-guard.py, refuse for the opposite case, no agent or no wa
 keeps its own state. CLAUDE_INFLIGHT_WAIT_MIN sets WAIT_MIN (default 15); 0 turns the watch off, not the log.
 
 CLAUDE_INFLIGHT_LOG and CLAUDE_INFLIGHT_STATE_DIR move both, which is what a test run sets so that it never
-writes into the log the live sessions read. Read the log with:
+writes into the log the live sessions read (INFLIGHT_LOG and INFLIGHT_STATE_DIR, their older names, still work).
+Read the log with:
     python scripts/agents-in-flight.py --log --session <prefix> --since "<local>"
 """
 import hashlib
@@ -40,6 +46,7 @@ LOG = os.path.join(HOOKS_DIR, "inflight.log")
 STATE_DIR = os.path.join(HOOKS_DIR, "inflight-state")
 TASK_RE = re.compile(r"<task-id>([0-9a-f]+)</task-id>.*?<status>(\w+)</status>", re.S)
 STOP_RE = re.compile(r"Successfully stopped task: ([0-9a-f]{12,})")
+UNKNOWN_RE = re.compile(r"\s*(?:<tool_use_error>)?No task found with ID: ([0-9a-f]{12,})")
 END_STATES = ("completed", "failed", "killed", "cancelled", "error", "stopped")
 HEAD_BYTES = 4096
 PRUNE_DAYS = 7
@@ -56,14 +63,23 @@ CMD_POS = r"(?:^|[;&|({]|\b(?:do|then|else)\b)\s*"
 WAIT_CMD_RE = re.compile(
     CMD_POS + r"(?:sleep|Start-Sleep|Wait-Process|tail\s+-[a-zA-Z]*f|read\s+-t|Get-Content\b[^|;]*-Wait)\b", re.I)
 QUOTED_RE = re.compile(r"\"[^\"]*\"|'[^']*'")
+HOUSE_RULE = (" The house rule for a wait: the agent writes its state and ends, and a shell of the seat waits for the"
+              " exit file.")
+MIN_WAITS = 3  # fewer waits than this are a pause, not a run
+STATUS_WORD_RE = re.compile(r"(?:cd|date|echo|tasklist|ps|test|\[|Get-Date|Get-Process|Test-Path)(?=\s|$)", re.I)
+FILE_WORD_RE = re.compile(r"(?:cat|tail|head|ls|stat|wc|grep|Get-Content|Get-Item)\s", re.I)
+FILTER_WORD_RE = re.compile(r"(?:tail|head|wc|grep|cut|tr|sort|Select-Object|Select-String)(?=\s|$)", re.I)
+STATUS_FILE_RE = re.compile(r"\.(?:exit|log|pid)\d*(?!\w)", re.I)
+SUBSHELL_RE = re.compile(r"\$\(([^()]*)\)")
+QUIET_RE = re.compile(r"\d?>\s*(?:/dev/null|\$null|&\d)")
 
 
 def log_path():
-    return os.environ.get("CLAUDE_INFLIGHT_LOG") or LOG
+    return os.environ.get("CLAUDE_INFLIGHT_LOG") or os.environ.get("INFLIGHT_LOG") or LOG
 
 
 def state_dir():
-    return os.environ.get("CLAUDE_INFLIGHT_STATE_DIR") or STATE_DIR
+    return os.environ.get("CLAUDE_INFLIGHT_STATE_DIR") or os.environ.get("INFLIGHT_STATE_DIR") or STATE_DIR
 
 
 def wait_minutes():
@@ -130,6 +146,45 @@ def is_wait_command(command):
     return bool(WAIT_CMD_RE.search(QUOTED_RE.sub('""', command)))
 
 
+def is_status_read(name, data):
+    """True for a call that only looks at how a job stands: a short command whose every statement lists processes,
+    reads an exit, log or pid file, or prints the time, or the Read tool on such a file. A command that writes, runs
+    a program or reads any other file is work."""
+    if name == "Read":
+        return bool(STATUS_FILE_RE.search(str(data.get("file_path") or "")))
+    command = data.get("command") or ""
+    if name not in ("Bash", "PowerShell") or not command or len(command) > MAX_POLL_CMD:
+        return False
+    outer = SUBSHELL_RE.sub("x", command)
+    if "$(" in outer or "`" in outer:
+        return False
+    for text in SUBSHELL_RE.findall(command) + [outer]:
+        # A separator inside quotes is data, and an output thrown away writes nothing.
+        text = QUIET_RE.sub("", QUOTED_RE.sub(lambda quoted: re.sub(r"[;&|<>\n]", "_", quoted.group()), text))
+        if ">" in text:
+            return False
+        for statement in re.split(r"[;\n]|&&|\|\||&", text):
+            first, *filters = [part.strip() for part in statement.split("|")]
+            if first and not (STATUS_WORD_RE.match(first)
+                              or (FILE_WORD_RE.match(first) and STATUS_FILE_RE.search(first))):
+                return False
+            if not all(FILTER_WORD_RE.match(part) for part in filters):
+                return False
+    return True
+
+
+def waiting_run(calls):
+    """(time of its first wait, number of waits) of the run of waits that calls ends in. Status reads neither break
+    the run nor count in it."""
+    first, count = None, 0
+    for name, data, stamp in reversed(calls):
+        if name in ("Bash", "PowerShell") and is_wait_command(data.get("command")):
+            first, count = stamp or first, count + 1
+        elif not is_status_read(name, data):
+            break
+    return first, count
+
+
 def first_stamp(path):
     """Time of the first dated entry of a transcript, or None."""
     try:
@@ -192,7 +247,7 @@ def classify_waiting(entry, now, wait):
                 for block in content:
                     if isinstance(block, dict) and block.get("type") == "tool_use":
                         running = True  # no tool_result is written after it yet
-                        calls.append((block.get("name"), (block.get("input") or {}).get("command"), stamp))
+                        calls.append((block.get("name"), block.get("input") or {}, stamp))
             if newest is None:
                 newest = os.path.getmtime(path)
             if now - newest > NOTE_MAX_AGE:
@@ -200,11 +255,9 @@ def classify_waiting(entry, now, wait):
             idle = (now - newest) / 60.0
             if idle > wait and not running:
                 return "idle transcript", int(idle)
-            last = calls[-3:]
-            if len(last) == 3 and all(name in ("Bash", "PowerShell") and is_wait_command(cmd) for name, cmd, _ in last):
-                first = last[0][2]
-                if first and (now - first) / 60.0 > wait:
-                    return "last 3 calls only wait or poll", int((now - first) / 60.0)
+            first, count = waiting_run(calls)
+            if count >= MIN_WAITS and first and (now - first) / 60.0 > wait:
+                return "last %d calls only wait or poll" % count, int((now - first) / 60.0)
             return None
     except Exception:
         return None
@@ -230,6 +283,29 @@ def note_background_waits(record, waits, now):
                                              "d": " ".join(name.group(1).split()) if name else "?"})
         else:
             waits.pop(task.group(1), None)
+
+
+def ended_for_good(line):
+    """Ids whose last task-notification in this line has a terminal status and does not say that the agent waits on
+    its own work. The harness delivers one as a message of its own, or, while the session works, inside a block
+    after a tool result, so the whole line is read. The request log repeats old notices and tells nothing new."""
+    if "<task-notification>" not in line or line.startswith('{"type":"api-request'):
+        return set()
+    over = {}
+    for block in line.split("<task-notification>")[1:]:
+        found = TASK_RE.search(block)
+        if found:
+            over[found.group(1)] = found.group(2) in END_STATES and not BG_WAIT_RE.search(block.split("</summary>")[0])
+    return {aid for aid, ended in over.items() if ended}
+
+
+def unknown_tasks(record):
+    """Ids of which a tool answered that there is no such task. Only the tool's own error counts, never the same
+    words printed by a command."""
+    content = (record.get("message") or {}).get("content")
+    found = [UNKNOWN_RE.match(str(block.get("content"))) for block in (content if isinstance(content, list) else [])
+             if isinstance(block, dict) and block.get("type") == "tool_result" and block.get("is_error")]
+    return {match.group(1) for match in found if match}
 
 
 def find_waiting(live, meta, waits, sub_dir, now, wait):
@@ -307,12 +383,16 @@ def main():
                     waits.pop(aid, None)
                 continue
             ends = {tid for tid, st in TASK_RE.findall(line) if st in END_STATES} if "<task-notification>" in line else set()
+            gone = set(STOP_RE.findall(line)) if "Successfully stopped task" in line else set()
+            for tid in ended_for_good(line):
+                waits.pop(tid, None)
             if '"type":"user"' in line:
                 try:
                     record = json.loads(line)
                 except ValueError:
                     record = None
                 if isinstance(record, dict) and record.get("type") == "user":
+                    gone |= unknown_tasks(record)
                     note_background_waits(record, waits, now)
                     content = (record.get("message") or {}).get("content")
                     is_text = isinstance(content, str) or (
@@ -325,10 +405,9 @@ def main():
                         continue
             if ends:
                 pending |= ends
-            if "Successfully stopped task" in line:
-                for tid in STOP_RE.findall(line):
-                    for held in (live, waits, reported, blocks):
-                        held.pop(tid, None)
+            for tid in gone:
+                for held in (live, waits, reported, blocks):
+                    held.pop(tid, None)
         # An end already queued for delivery is an end: the session wakes for it right after this Stop, so the
         # count at the turn end excludes it (agents-in-flight.py applies the same flush at the end of a transcript).
         for tid in pending:
@@ -349,7 +428,7 @@ def main():
         if fresh:
             sys.stdout.write(json.dumps({"decision": "block", "reason": " | ".join(
                 "Subagent %s (%s) has waited %d min (%s): TaskStop it, or say in one line why it must keep waiting."
-                % (desc[:120], aid, minutes, reason) for aid, desc, reason, minutes in fresh)}))
+                % (desc[:120], aid, minutes, reason) for aid, desc, reason, minutes in fresh) + HOUSE_RULE}))
             sys.stdout.flush()
         # The state is saved last: an agent counts as reported only once its row is written and the refusal printed.
         for row in fresh:

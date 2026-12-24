@@ -28,6 +28,7 @@ HOOKS = os.path.dirname(HERE)
 ROOT = os.path.dirname(os.path.dirname(HOOKS))
 HOOK = os.path.join(HOOKS, "inflight.py")
 READER = os.path.join(ROOT, "scripts", "agents-in-flight.py")
+BURSTS = os.path.join(HERE, "fixtures", "inflight-poll-bursts.jsonl")
 
 AGENT_ID = "a1b2c3d4e5f6"
 DESCRIPTION = "Lane w99 implement"
@@ -192,7 +193,7 @@ def notification(minutes_ago, says, origin=True):
     return record
 
 
-class WaitingWatchTest(unittest.TestCase):
+class WaitingWatchCase(unittest.TestCase):
     """The parent transcript is <tmp>/<session>.jsonl and the agent's own is
     <tmp>/<session>/subagents/agent-<id>.jsonl, the layout the harness writes."""
 
@@ -249,6 +250,8 @@ class WaitingWatchTest(unittest.TestCase):
         with open(self.state_file, "w", encoding="utf-8") as handle:
             json.dump(state, handle)
 
+
+class WaitingWatchTest(WaitingWatchCase):
     def test_a_polling_agent_is_refused_once_and_logged(self):
         self.spawn()
         self.agent([tool_call(POLL, 20), tool_call("sleep 120; ls hold.exit", 18),
@@ -426,6 +429,174 @@ class WaitingWatchTest(unittest.TestCase):
         self.assertEqual(0, done.returncode, done.stderr[-400:])
         self.assertIn(": 1 entries", out)
         self.assertIn("live=1 (poller)", out)
+
+
+def end_notice(says="finished", status="completed"):
+    return ("<task-notification>\n<task-id>%s</task-id>\n<status>%s</status>\n<summary>Agent \"poller\" %s"
+            "</summary>\n</task-notification>" % (WAITING_ID, status, says))
+
+
+def reminder(text):
+    return "<system-reminder>\n[SYSTEM NOTIFICATION - NOT USER INPUT]\n\n%s\n</system-reminder>" % text
+
+
+def queued(minutes_ago, text):
+    """A notice that lands while the parent works: the harness puts it after a tool result, as an attachment."""
+    return {"type": "attachment", "timestamp": iso(minutes_ago), "renderedRole": "system",
+            "attachment": {"type": "queued_command", "prompt": text, "commandMode": "task-notification"},
+            "rendered": [{"content": reminder(text)}]}
+
+
+def unknown_task(minutes_ago, is_error=True):
+    said = "No task found with ID: %s. Background agents running or waiting: a99999999999999ff (other)" % WAITING_ID
+    return {"type": "user", "timestamp": iso(minutes_ago), "toolUseResult": "Error: " + said, "message": {"content": [
+        {"type": "tool_result", "is_error": is_error, "content": "<tool_use_error>%s</tool_use_error>" % said}]}}
+
+
+class InflightWaitBurstTest(WaitingWatchCase):
+    """An agent that polls in bursts is aged by its whole run of waits, and an agent that ended is not named."""
+
+    def again(self):
+        """A clean parent, agent and state for the next case of a loop."""
+        shutil.rmtree(self.state, ignore_errors=True)
+        for path in (self.parent, self.log, os.path.join(self.subagents, "agent-" + WAITING_ID + ".jsonl")):
+            if os.path.exists(path):
+                os.remove(path)
+
+    def test_burst_of_polls_is_flagged(self):
+        # The real transcript of 2026-12-23, trimmed: three or four poll loops in one message, then eleven minutes of
+        # silence, then the next three. The last record of the fixture lands one minute ago.
+        with open(BURSTS, encoding="utf-8") as handle:
+            records = [json.loads(line) for line in handle]
+        stamps = [datetime.fromisoformat(r["timestamp"].replace("Z", "+00:00")).timestamp()
+                  for r in records if "timestamp" in r]
+        shift = time.time() - 60 - max(stamps)
+        for record in records:
+            if "timestamp" in record:
+                old = datetime.fromisoformat(record["timestamp"].replace("Z", "+00:00")).timestamp()
+                record["timestamp"] = datetime.fromtimestamp(old + shift, timezone.utc).isoformat()
+        self.spawn(minutes_ago=100)
+        self.agent(records)
+        reason = self.blocked()
+        # From the launch and wait at 04:40:25 to the last poll at 05:13:11, and the minute since.
+        self.assertIn("Subagent poller (%s) has waited 33 min (last 15 calls only wait or poll)" % WAITING_ID, reason)
+        self.assertIn(" WAITING %s poller last 15 calls only wait or poll 33\n" % WAITING_ID, self.log_text())
+
+    def test_the_reason_says_who_waits_instead(self):
+        self.spawn()
+        self.agent([tool_call(POLL, 20), tool_call(POLL, 19), tool_call(POLL, 1)])
+        self.assertIn("the agent writes its state and ends, and a shell of the seat waits for the exit file",
+                      self.blocked())
+
+    def test_status_read_does_not_break_the_run(self):
+        for read in ('tasklist //FI "PID eq $(cat out/job.pid)" //NH | tail -1', "tail -4 logs/job.log | cut -c1-150",
+                     "cd /work/lane; date +%T; cat logs/job.exit2", 'ls -la "logs/job.log" 2>/dev/null; cat a.exit',
+                     'grep -cE "PASS|FAIL" logs/job.log && tail -1 logs/job.log'):
+            with self.subTest(read=read):
+                self.again()
+                self.spawn()
+                self.agent([tool_call(POLL, 30), tool_call(read, 22), tool_call(POLL, 21), tool_call(read, 12),
+                            tool_call(read, 11), tool_call(POLL, 3), tool_call(read, 1)])
+                self.assertIn("has waited 30 min (last 3 calls only wait or poll)", self.blocked())
+        for name, data in (("PowerShell", {"command": "Get-Content C:/work/job.log -Tail 3"}),
+                           ("Read", {"file_path": "C:/work/logs/job.exit"})):
+            with self.subTest(tool=name):
+                self.again()
+                self.spawn()
+                read = tool_call("x", 11, name)
+                read["message"]["content"][0]["input"] = data
+                self.agent([tool_call(POLL, 30), tool_call(POLL, 21), read, tool_call(POLL, 3)])
+                self.assertIn("has waited 30 min (last 3 calls only wait or poll)", self.blocked())
+
+    def test_real_work_between_waits_is_not_flagged(self):
+        for work in ("python build.py", "cat src/app.py", "cat logs/job.log; python fix.py",
+                     "tail -1 job.log > note.txt", "cat job.log | xargs rm", "cp a.log b.log", "echo $(python fix.py job.log)", "ls src",
+                     "echo `python fix.py`", "echo $(rm $(cat a.log))",
+                     "cat a.log\nrm b.log", "tail -1 job.log" + " " * 600):
+            with self.subTest(work=work):
+                self.again()
+                self.spawn()
+                self.agent([tool_call(POLL, 38), tool_call(POLL, 30), tool_call(POLL, 25), tool_call(work, 10),
+                            tool_call(POLL, 9), tool_call(POLL, 8), tool_call(POLL, 1)])
+                self.assertIsNone(self.stop())
+        for name in ("Write", "Edit", "Read"):
+            with self.subTest(tool=name):
+                self.again()
+                self.spawn()
+                self.agent([tool_call(POLL, 38), tool_call(POLL, 30), tool_call(POLL, 25), tool_call("x", 10, name),
+                            tool_call(POLL, 9), tool_call(POLL, 8), tool_call(POLL, 1)])
+                self.assertIsNone(self.stop())
+
+    def test_the_older_names_of_the_log_and_the_state_still_move_them(self):
+        self.spawn(minutes_ago=1)
+        env = dict(os.environ, INFLIGHT_LOG=self.log, INFLIGHT_STATE_DIR=self.state)
+        for name in ("CLAUDE_INFLIGHT_LOG", "CLAUDE_INFLIGHT_STATE_DIR"):
+            env.pop(name, None)
+        env["USERPROFILE"] = env["HOME"] = self.tmp  # a miss writes here and not into the real log
+        payload = json.dumps({"session_id": SESSION, "transcript_path": self.parent}).encode("utf-8")
+        subprocess.run([sys.executable, HOOK], input=payload, env=env, cwd=self.tmp, timeout=60, check=True)
+        self.assertIn(" 11111111 1 poller\n", self.log_text())
+        self.assertEqual([WAITING_ID], list(self.read_state()["live"]))
+
+    def test_two_waits_are_no_run(self):
+        # The status reads around them do not count as the third.
+        self.spawn()
+        self.agent([tool_call("x", 35, "Write"), tool_call("tail -1 job.log", 34), tool_call(POLL, 30),
+                    tool_call("tail -1 job.log", 20), tool_call(POLL, 10), tool_call("tail -1 job.log", 1)])
+        self.assertIsNone(self.stop())
+
+    def test_end_inside_a_tool_result_record_counts(self):
+        ended = {
+            "a tool result": tool_result(18, "done\n" + reminder(end_notice())),
+            "a tool result in blocks": tool_result(18, [{"type": "text", "text": "done"},
+                                                        {"type": "text", "text": reminder(end_notice())}]),
+            "an attachment after a tool result": queued(18, end_notice()),
+            "a stopped agent": queued(18, end_notice("was stopped by Claude", "killed")),
+        }
+        for name, record in ended.items():
+            with self.subTest(shape=name):
+                self.again()
+                self.spawn(minutes_ago=60)
+                self.append(self.parent, [notification(20, OWN_WORK), tool_result(19), record])
+                self.assertIsNone(self.stop())
+                state = self.read_state()
+                self.assertEqual(({}, {}), (state["live"], state["bg"]))
+                self.assertIn(" 11111111 0 \n", self.log_text())
+
+    def test_a_notice_that_ends_nothing_leaves_the_wait(self):
+        # A second notice that still says it waits, an older end repeated by the request log, and an end without a
+        # terminal status: the agent is named as before.
+        blob = {"type": "api-request-blob", "message": {"content": reminder(end_notice())}}
+        for name, record in {"waits again": queued(18, end_notice(OWN_WORK)), "a request copy": blob,
+                             "still running": queued(18, end_notice("is running", "running"))}.items():
+            with self.subTest(notice=name):
+                self.again()
+                self.spawn(minutes_ago=60)
+                self.append(self.parent, [notification(20, OWN_WORK), record])
+                self.assertIn("has waited 20 min (notification: waiting on its own background work)", self.blocked())
+
+    def test_taskstop_unknown_id_counts_as_end(self):
+        self.spawn(minutes_ago=60)
+        self.append(self.parent, [notification(20, OWN_WORK)])
+        self.blocked()
+        self.append(self.parent, [unknown_task(0)])
+        self.assertIsNone(self.stop())
+        state = self.read_state()
+        self.assertEqual(({}, {}, {}, {}), (state["live"], state["bg"], state["reported"], state["blocks"]))
+        # An agent that is live and polls, with no notice at all: the answer alone takes it out.
+        self.again()
+        self.spawn()
+        self.agent([tool_call(POLL, 20), tool_call(POLL, 19), tool_call(POLL, 1)])
+        self.append(self.parent, [unknown_task(0)])
+        self.assertIsNone(self.stop())
+        self.assertEqual({}, self.read_state()["live"])
+
+    def test_the_unknown_id_printed_by_a_command_ends_nothing(self):
+        self.spawn()
+        self.agent([tool_call(POLL, 20), tool_call(POLL, 19), tool_call(POLL, 1)])
+        printed = tool_result(0, "grep: No task found with ID: %s. Background agents" % WAITING_ID)
+        self.append(self.parent, [printed, unknown_task(0, is_error=False)])
+        self.blocked()
 
 
 if __name__ == "__main__":
