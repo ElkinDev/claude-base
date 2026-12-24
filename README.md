@@ -172,7 +172,16 @@ whose layout it cannot write back byte for byte left alone; `-NoHookMerge` at th
 A running session's file watcher normally picks the change up; if a new hook does not show in one, reopen it.
 From a clone the same update is `git pull` and then `install.ps1`. `INSTALL.md` has the details.
 
-To have it done for you every day, add `-AutoUpdate` at the end of the line once. It registers a scheduled task of
+To have it done for you every day, paste this once: it is the same line with the daily update switched on, and it
+installs the kit too on a machine that does not have it. On Windows:
+```
+powershell -NoExit -NoProfile -ExecutionPolicy Bypass -Command "ri ~\claude-base-get.ps1 -ea 0; irm https://raw.githubusercontent.com/ElkinDev/claude-base/main/install/get.ps1 -OutFile ~\claude-base-get.ps1; ~\claude-base-get.ps1 -AutoUpdate"
+```
+On macOS:
+```
+curl -fsSL https://raw.githubusercontent.com/ElkinDev/claude-base/main/install/get.sh | bash -s -- --auto-update
+```
+If you installed with other options, keep them on the line. On Windows it registers a scheduled task of
 your own user, with no elevation, that pulls the clone at 05:00 (or as soon as you sign in after a day the machine
 was off), hidden and with no question, and installs only when the clone moved past the last install. It follows
 your last choices, never the ones of the day you enabled it: every install, by hand or by the task, records the
@@ -184,7 +193,8 @@ the hooks it added) or failed, with the log path. A failed pull (a clone with ch
 moved clone) changes nothing; a run that hung on something is stopped after 30 minutes and reported the same way. A
 pull that worked followed by an install that failed leaves the clone at the new commit and the kit home as that
 install left it, and the next day's run tries the install again. `-NoAutoUpdate` on the same line removes the task
-and does nothing else, even with the clone gone.
+and does nothing else, even with the clone gone. On macOS the job is a LaunchAgent of your own user, at the same hour, and
+`--no-auto-update` removes it.
 
 By hand, from a clone:
 ```
