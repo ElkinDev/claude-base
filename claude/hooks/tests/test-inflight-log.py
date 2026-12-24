@@ -640,7 +640,7 @@ class InflightWaitReviewTest(WaitingWatchCase):
                      "sort -o %s.txt b.txt; sleep 5", "python tools/fix.py %s; sleep 5",
                      "timeout 60 python -I tools/fix.py %s; sleep 5", "bash 'run it.sh' %s; sleep 5",
                      "for f in %s; do rm $f; sleep 5; done", "X=1 ./run.sh %s; sleep 5",
-                     "powershell -File C:/t/detach.ps1 -Log %s.log; sleep 5",
+                     "cmd //c powershell -File C:/t/detach.ps1 -Log %s.log; sleep 5",
                      "Start-Process render.exe %s; Start-Sleep 5", "Set-Content a.txt %s; Start-Sleep 5"):
             with self.subTest(work=work):
                 self.again()
@@ -738,6 +738,10 @@ class InflightWaitReviewTest(WaitingWatchCase):
             "a reminder in the middle of an output": printed(1, "a\n%s\nb" % reminder(end)),
             "an output with nothing but the notice": printed(1, end),
             "a reminder at the end of an output": printed(1, "a\n" + reminder(end)),
+            "a reminder in the middle of another tool's answer": tool_result(1, "a\n%s\nb" % reminder(end)),
+            "a message typed while the session works": enqueued(1, "look: " + end),
+            "the same message when it is delivered": {"type": "attachment", "timestamp": iso(1), "attachment": {
+                "type": "queued_command", "commandMode": "prompt", "prompt": end}},
             "a command that holds it": tool_call("cat <<E\n%s\nE" % end, 1),
             "a message a person pasted": dict(notification(1, "finished", origin=False)),
             "a message with text blocks": {"type": "user", "timestamp": iso(1), "message": {
