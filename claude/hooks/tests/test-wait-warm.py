@@ -435,6 +435,8 @@ class Texts(unittest.TestCase):
                               "next command, and end your turn with the exit file's path and the time it should finish: "
                               "a shell of the main session waits and resumes you.", text)
                 self.assertIn("at most 60 s of sleep in one call, 120 s with adb.", text)
+                # the final message waits for every command, so the turn that ends earlier is named a checkpoint
+                self.assertIn("end your turn with a checkpoint, not the final message,", text)
 
     def test_the_270_s_wait_is_for_main_sessions_and_pane_lanes(self):
         skill = self.read("plugins", "orchestration", "skills", "wave-orchestration", "SKILL.md")
