@@ -185,6 +185,17 @@ WAITS = {
     "an unbounded loop with adb": "until adb shell getprop sys.boot_completed | grep -q 1; do sleep 2; done",
     "a phone round over 120 s": "for i in $(seq 1 13); do adb shell uptime; sleep 10; done",
     "adb in a word that is only text": "echo adb; sleep 90",
+    "a helper loop that nothing kills": "(while true; do nvidia-smi >> g.csv; sleep 5; done) & M=$!; python train.py; wait $M",
+    "a helper that is only asked for": "tail -f b.log & M=$!; python train.py; kill -0 $M; wait $M",
+    "a helper that is only asked for by -s": "tail -f b.log & M=$!; python train.py; kill -s 0 $M; wait $M",
+    "a helper that is only stopped": "tail -f b.log & M=$!; python train.py; kill -STOP $M; wait $M",
+    "a helper killed after the wait": "tail -f b.log & M=$!; python train.py; wait $M; kill $M",
+    "another job killed": "tail -f b.log & M=$!; npm test & N=$!; kill $N; wait $M",
+    "another job killed by its number": "tail -f b.log & npm test & kill %2; wait",
+    "a process of another call killed": "tail -f b.log & kill 4711; wait",
+    "a helper started after the kill": "tail -f a.log & M=$!; kill $M; tail -f b.log & wait",
+    "a time limit made by hand": "npm test & P=$!; (sleep 90; kill $P) & wait $P",
+    "one of two helpers killed": "tail -f a.log & tail -f b.log & kill %1; wait",
 }
 WORK = {
     "no sleep": "ls -la; git status",
@@ -245,6 +256,18 @@ WORK = {
     "xargs": "seq 1 9 | xargs -P4 -I{} python job.py {}",
     "an unclosed quote": "echo 'sleep 600",
     "PowerShell that reads": 'powershell -NoProfile -Command "Get-Process | Select-Object -First 3; Start-Sleep 2"',
+    "a helper loop killed before the wait": "(while true; do nvidia-smi >> g.csv; sleep 5; done) & M=$!; python train.py; "
+                                            "kill $M; wait $M",
+    "a tail -f killed before the wait": "tail -f b.log & M=$!; python train.py; kill $M; wait $M",
+    "a helper killed by its number": "while :; do df >> d.csv; sleep 5; done & npm test; kill %1; wait",
+    "a helper killed as the last job": "npm test & tail -f b.log & kill %%; wait",
+    "a helper of a second round killed by its number": "npm ci & wait; tail -f b.log & npm test; kill %1; wait",
+    "two helpers killed by one kill": "tail -f a.log & A=$!; tail -f b.log & B=$!; npm test; kill -9 $A \"$B\" 2>/dev/null; wait",
+    "two helpers killed from a list": "tail -f a.log & P=$!; tail -f b.log & P=\"$P $!\"; npm test; kill -TERM $P; wait",
+    "every helper killed": "tail -f a.log & tail -f b.log & npm test; kill $(jobs -p); wait",
+    "a helper killed by -s": "tail -f b.log & npm test; kill -s KILL $!; wait",
+    "a helper killed with its group": "tail -f b.log & M=$!; npm test; kill -- -$M; wait $M",
+    "a helper that is killed when it still runs": "sleep 300 & M=$!; npm test; if kill -0 $M; then kill $M; fi; wait $M",
 }
 PS_WAITS = {
     "Start-Sleep over 60 s": "Start-Sleep -Seconds 90; Get-Content a.log",
@@ -282,6 +305,35 @@ PS_WAITS = {
     "a sleep in bash -c": "bash -c 'sleep 90; cat a.exit'",
     "a sleep in a loop's condition": "foreach ($i in 1..3) { while ($(Start-Sleep 30; $n -lt 1)) { $n++ } }",
     "a Windows timeout": "cmd /c timeout /t 90 /nobreak",
+    "Wait-Process on a process started without -PassThru": "Start-Process npm -ArgumentList @('run','build'); Wait-Process npm",
+    "Wait-Process with -PassThru of a command in the brackets": "Start-Process npm -ArgumentList (Copy-Item a b -PassThru); "
+                                                                "Wait-Process npm",
+    "Wait-Process with -PassThru of the next command": "Start-Process npm -ArgumentList @('test'); Copy-Item a b -PassThru; "
+                                                       "Wait-Process npm",
+    "Wait-Process with -PassThru of the next line": "Start-Process npm -ArgumentList @('test')\nCopy-Item a b -PassThru\n"
+                                                    "Wait-Process npm",
+    "Wait-Process with -PassThru behind the block": "if ($a) { Start-Process npm } Copy-Item a b -PassThru; Wait-Process npm",
+    "Wait-Process with -PassThru false in the splat": "$a = @{ FilePath = 'npm'; PassThru = $false }; Start-Process @a; "
+                                                      "Wait-Process npm",
+    "a sleep in the brackets of a command": "Start-Process npm -ArgumentList @('a', $(Start-Sleep 70; 'b')) -PassThru",
+    "a phone sleep behind a bracket": "adb -s (Get-Content id.txt) shell 'sleep 150; uptime'",
+    "a job that sleeps, with a table before its block": "$j = Start-Job -ArgumentList @{ a = 1 } -ScriptBlock { Start-Sleep 90 }; "
+                                                        "$j | Wait-Job",
+    "a sleep beside the block of a job": "Start-Job { npm test } -ArgumentList $(Start-Sleep 70; 1)",
+    "Wait-Job behind return": "function f { return Wait-Job -Id 5 }; f",
+    "Wait-Process by its module": "Microsoft.PowerShell.Management\\Wait-Process -Id 4711",
+    "Wait-Job on a job of another call that is named": "Get-Help Start-Job; Wait-Job -Id 5",
+    "Get-Content -Wait behind a bracket": "Get-Content (Join-Path $d 'a.log') -Wait",
+    "wait-marker.ps1 on a path in brackets": ".\\wait-marker.ps1 (Join-Path $d 'a.exit') 240",
+    "Wait-Job on a job that nobody stops": "$j = Start-Job { while ($true) { nvidia-smi; Start-Sleep 5 } }; npm test; Wait-Job $j",
+    "Wait-Job with another job stopped": "$j = Start-Job { Start-Sleep 90 }; $k = Start-Job { npm test }; Stop-Job $k; Wait-Job $j",
+    "a sleep in a table that a job is given": "Start-Job -FilePath b.ps1 -ArgumentList @{ a = $(Start-Sleep 70; 1) }",
+    "Get-Content -Wait beside an own job": "Start-Job { npm test }; Get-Content a.log -Wait",
+    "Get-Content -Wait by a splat": "$a = @{ Path = 'a.log'; Wait = $true }; Get-Content @a",
+    "gc -Wait": "gc a.log -Wait",
+    "Receive-Job -Wait on a job of another call": "Receive-Job -Id 5 -Wait",
+    "Wait-Job on a job that sleeps, another one stopped in a pipe": "$j = Start-Job { npm test }; $k = Start-Job { Start-Sleep 90 }; "
+                                                                    "$j | Stop-Job; Wait-Job $k",
 }
 PS_WORK = {
     "a short sleep": "Start-Sleep -Seconds 50; Get-Content a.log",
@@ -315,6 +367,58 @@ PS_WORK = {
     "a phone by a joined path": "$adb = Join-Path $env:SDK 'platform-tools\\adb.exe'; & $adb shell uptime; Start-Sleep 90",
     "a phone by its command": "$adb = (Get-Command adb).Source; & $adb shell uptime; Start-Sleep 90",
     "a phone by Start-Process": "Start-Process adb -ArgumentList 'shell uptime' -Wait; Start-Sleep 90",
+    "Wait-Process on its own process, -PassThru behind a list": "$p = Start-Process npm -ArgumentList @('run','build') -PassThru; "
+                                                                "$p | Wait-Process",
+    "Wait-Process on its own process, -PassThru before the list": "$p = Start-Process npm -PassThru -ArgumentList @('run','build'); "
+                                                                  "$p | Wait-Process",
+    # an agent's own test run of 2026-12-17
+    "Wait-Process on its own test run": "$out = 'C:\\work\\tests.txt'; $p = Start-Process -FilePath 'C:\\venv\\python.exe' "
+        "-ArgumentList '-m','pytest','-q' -WorkingDirectory 'C:\\work' -RedirectStandardOutput $out -RedirectStandardError "
+        "($out + '.err') -PassThru -WindowStyle Hidden; $p | Wait-Process -Timeout 500; Get-Content $out -Tail 30",
+    "Wait-Process on its own process, brackets in brackets": "$p = Start-Process npm -ArgumentList @('run', (Join-Path $d "
+        "(Split-Path $f)), $x[0]) -PassThru\nWait-Process -Id $p.Id",
+    "Wait-Process on its own process, a table and a block": "$p = Start-Process npm -Environment @{ CI = '1'; A = $(if ($a) { 1 }) } "
+                                                            "-PassThru; $p | Wait-Process",
+    "Wait-Process on its own process, over three lines": "$p = Start-Process npm -ArgumentList @(\n  'run'\n  'build'\n) `\n  "
+                                                         "-WorkingDirectory 'C:\\work' `\r\n  -PassThru\n$p | Wait-Process",
+    "Wait-Process on its own process, a line that ends in a comma": "$p = Start-Process npm -ArgumentList 'run',\n  'build' "
+                                                                    "-PassThru\n$p | Wait-Process",
+    "Wait-Process on its own process, by a splat": "$a = @{\n  FilePath = 'npm'\n  ArgumentList = @('run', 'build')\n  "
+                                                   "PassThru = $true\n}\n$p = Start-Process @a\n$p | Wait-Process",
+    "Wait-Process on its own process, a splat and -PassThru": "$a = @{ FilePath = 'npm' }; $p = Start-Process @a -PassThru; "
+                                                              "$p | Wait-Process",
+    "Wait-Process on the process in its brackets": "Wait-Process -Id (Start-Process npm -ArgumentList @('test') -PassThru).Id",
+    "Wait-Process with a short timeout behind a bracket": "Wait-Process -Id (Get-Content a.pid) -Timeout 30",
+    "a phone by Start-Process behind a bracket": "Start-Process -WorkingDirectory (Get-Location) -FilePath adb -Wait; Start-Sleep 90",
+    "Wait-Job on a job from a file": "Start-Job -FilePath b.ps1; Get-Job | Wait-Job",
+    "Wait-Job on a job from a variable": "$sb = { npm test }; Start-Job $sb | Wait-Job",
+    "Wait-Job on a job from a variable, then a block": "$sb = { npm test }; Start-Job $sb | Wait-Job | ForEach-Object { $_.Id }",
+    "Wait-Job on a job from a file with its arguments": "$j = Start-Job -FilePath (Join-Path $d 'b.ps1') -ArgumentList @{ a = 1 }; "
+                                                        "Wait-Job $j",
+    "Wait-Job on the job in its brackets": "Wait-Job (Start-Job { npm test })",
+    "a job that sleeps, with a table before its block": "Start-Job -ArgumentList @{ a = 1 } -ScriptBlock { Start-Sleep 90 }",
+    "Wait-Process as a word to search": "rg -n Wait-Process claude",
+    "Wait-Process as a topic": "Get-Help Wait-Process",
+    "Wait-Job as a pattern": "Select-String -Pattern Wait-Job *.ps1",
+    "Wait-Job as a word to look up": "Get-Command Wait-Job | Format-List",
+    "cat -Wait as the program of a process": "Start-Process C:\\bin\\cat -Wait",
+    "Wait-Job on a helper that is stopped": "$j = Start-Job { while ($true) { nvidia-smi; Start-Sleep 5 } }; npm test; Stop-Job $j; "
+                                            "Wait-Job $j",
+    "Wait-Job on a helper that is stopped in a pipe": "$j = Start-Job { Start-Sleep 300 }; npm test; $j | Stop-Job; $j | Wait-Job",
+    "Wait-Job on helpers in a list that is stopped": "$h = @(); $h += Start-Job { Start-Sleep 300 }; npm test; Stop-Job $h; "
+                                                     "$h | Wait-Job",
+    "Wait-Job on helpers that are all stopped": "Start-Job { Start-Sleep 300 }; npm test; Get-Job | Stop-Job; Get-Job | Wait-Job",
+    "Wait-Process on its own process, by a splat of one line": "$a = @{ FilePath = 'npm'; PassThru = $true }; $p = Start-Process @a; "
+                                                               "$p | Wait-Process",
+    "wait-marker.ps1 with 30 s on a path in brackets": ".\\wait-marker.ps1 (Join-Path $d 'a.exit') 30",
+    "a phone by Start-Process on a joined path": "Start-Process (Join-Path $env:SDK 'adb.exe') -ArgumentList 'shell uptime' -Wait; "
+                                                 "Start-Sleep 90",
+    "a phone by a splat": "$a = @{ FilePath = 'adb'; ArgumentList = 'shell uptime' }; Start-Process @a; Start-Sleep 90",
+    "a sleep in the brackets of a wait counts once": "Wait-Process -Id $(Start-Sleep 40; 5) -Timeout 10",
+    "a -Wait in the brackets of a look": "cat (Start-Process git -ArgumentList 'log' -Wait -PassThru).Path",
+    "Wait-Job on a thread job": "Start-ThreadJob { npm test } | Wait-Job",
+    "Wait-Job on a helper stopped after a first short wait": "$j = Start-Job { while (1) { Start-Sleep 5 } }; Wait-Job $j -Timeout 10; "
+                                                             "Stop-Job $j; Wait-Job $j",
 }
 
 # The refusal and the pass, each through the hook as the harness runs it.
@@ -396,6 +500,13 @@ marked = [run("sh wait-marker.sh a.exit 20; cat a.exit", agent="marked") for _ i
 case("a short wait-marker is a poll", marked[:2] == [(0, "")] * 2 and "third" in reason(marked[2][1]), str(marked))
 gathered = [run("node t.js > t.log 2>&1 & sleep 3; cat a.js; wait; cat t.log", agent="gathered") for _ in range(4)]
 case("a wait on the call's own work is never a poll", gathered == [(0, "")] * 4, str(gathered))
+killed = [run("tail -f b.log & M=$!; cat a.js; kill $M; wait $M", agent="killed") for _ in range(3)]
+case("a wait on a killed helper is no poll", killed == [(0, "")] * 3, str(killed))
+script = [run("Start-Job -FilePath b.ps1; Start-Sleep 5; Get-Content b.log", "PowerShell", agent="script") for _ in range(3)]
+case("PowerShell: a job from a file is work", script == [(0, "")] * 3, str(script))
+idle = [run("Start-Job { Start-Sleep 20 }; Get-Job | Wait-Job", "PowerShell", agent="idle") for _ in range(3)]
+case("PowerShell: a wait on a job that only sleeps is a poll", idle[:2] == [(0, "")] * 2 and "third" in reason(idle[2][1]),
+     str(idle))
 for number, step in enumerate((
         "adb shell input tap 5 5; Start-Sleep 3; adb exec-out screencap -p > s.png", "npm run build; Start-Sleep 3; Get-Content b.log",
         "npx vitest run\nStart-Sleep 3\nGet-Content b.log", "gradle assembleDebug; Start-Sleep 3; Get-Content b.log",
@@ -454,6 +565,9 @@ for name, command in {"deep brackets": "(" * 3000 + "sleep 90", "an open loop": 
                       "a lone done": "done; sleep 1", "ten thousand quotes": "'\"" * 5000 + " sleep 1"}.items():
     code, out = run(command)
     case("broken input exits 0: %s" % name, code == 0)
+began = time.time()
+case("PowerShell with 5000 open brackets is given up in time", run("a {" * 5000 + " sleep 1", "PowerShell")[0] == 0
+     and time.time() - began < 6, "%.1f s" % (time.time() - began))
 
 # Speed: the hook's own work on a long command, without the start of Python.
 if os.path.isfile(HOOK):
