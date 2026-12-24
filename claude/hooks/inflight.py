@@ -9,8 +9,10 @@ State per session in hooks/inflight-state/<session_id>.json: the byte offset alr
 head (a rewrite in place resets the state) and the live set, so a turn end reads only the new bytes of its transcript.
 Same rules as scripts/agents-in-flight.py: a spawn is a tool result with status async_launched (agentId,
 description); an end is a task-notification with a terminal status, or a TaskStop result naming the id; an end
-already queued for delivery counts as an end at the turn end. One end more, which that script does not read: a
-TaskStop that answers there is no task with the id. State files untouched for seven days are pruned.
+already queued for delivery counts as an end at the turn end. Three things more, which that script does not read: a
+TaskStop that answers there is no task with the id is an end; an agent that SendMessage resumes is live again from
+that moment, and an end from before it no longer counts; and a notification counts only where the harness itself
+wrote it, never where a command printed it or a report quotes it. State files untouched for seven days are pruned.
 
 Waiting watch: an agent that only waits holds a context open and pays for it, and nothing in the parent session
 shows it. A live agent older than WAIT_MIN minutes is read from the tail of its own transcript and counts as
@@ -18,15 +20,17 @@ waiting when it ends in a run of three or more tool calls that only wait or poll
 than WAIT_MIN, or when its newest entry is older than WAIT_MIN with no tool call still running. The run is measured
 whole because an agent sends its polls in bursts, three in one message and the next three when those return, and
 the last three are then always young. A read of an exit, log or pid file or of the process list between two waits
-belongs to the waiting and does not break the run; any other call does. An agent whose task-notification says it
-waits on its own background work or on a shell counts too, live or not, once that notification is WAIT_MIN old, and
-until a later one with a terminal status, wherever in a record it stands, or a TaskStop says that it ended. An
-agent whose transcript has been silent for more than a day died with no end record and is not named. A
-waiting agent gets one WAITING row in the log, which agents-in-flight.py skips, and the turn end is refused with
-{"decision": "block", "reason": ...}, at most once per REPORT_GAP_MIN minutes and MAX_BLOCKS times per agent. A
-Stop that is a refusal's own continuation (stop_hook_active) passes, so it never loops. The other two Stop hooks,
-idle-floor.py and idle-guard.py, refuse for the opposite case, no agent or no waker in flight, and each hook
-keeps its own state. CLAUDE_INFLIGHT_WAIT_MIN sets WAIT_MIN (default 15); 0 turns the watch off, not the log.
+belongs to the waiting and does not break the run; any other call does. A wait command that also writes, builds or
+launches is work: the run starts at it, unless it repeats the wait before it, numbers aside, which is how a script
+polls. A resumed agent waits from its resume on. An agent whose task-notification says it waits on its own
+background work or on a shell counts too, live or not, once that notification is WAIT_MIN old, and until a later one
+with a terminal status, a TaskStop or a resume ends that wait. An agent whose transcript has been silent for more
+than a day died with no end record and is not named. A waiting agent gets one WAITING row in the log, which
+agents-in-flight.py skips, and the turn end is refused with {"decision": "block", "reason": ...}, at most once per
+REPORT_GAP_MIN minutes and MAX_BLOCKS times per agent. A Stop that is a refusal's own continuation
+(stop_hook_active) passes, so it never loops. The other two Stop hooks, idle-floor.py and idle-guard.py, refuse for
+the opposite case, no agent or no waker in flight, and each hook keeps its own state. CLAUDE_INFLIGHT_WAIT_MIN sets
+WAIT_MIN (default 15); 0 turns the watch off, not the log.
 
 CLAUDE_INFLIGHT_LOG and CLAUDE_INFLIGHT_STATE_DIR move both, which is what a test run sets so that it never
 writes into the log the live sessions read (INFLIGHT_LOG and INFLIGHT_STATE_DIR, their older names, still work).
@@ -44,9 +48,15 @@ from datetime import datetime
 HOOKS_DIR = os.path.join(os.path.expanduser("~"), ".claude", "hooks")
 LOG = os.path.join(HOOKS_DIR, "inflight.log")
 STATE_DIR = os.path.join(HOOKS_DIR, "inflight-state")
-TASK_RE = re.compile(r"<task-id>([0-9a-f]+)</task-id>.*?<status>(\w+)</status>", re.S)
-STOP_RE = re.compile(r"Successfully stopped task: ([0-9a-f]{12,})")
+NOTICE = "<task-notification>"
+TASK_RE = re.compile(r"<task-id>([0-9a-f]+)</task-id>")
+STATUS_RE = re.compile(r"<status>(\w+)</status>")
+REMINDER_RE = re.compile(  # the notice in a reminder that closes a tool result
+    r"(?:^|\n)<system-reminder>(?:(?!</?system-reminder>).)*?"
+    r"(<task-notification>(?:(?!</?system-reminder>).)*)</system-reminder>\s*$", re.S)
+STOP_RE = re.compile(r'\s*(?:\{"message":\s*")?Successfully stopped task: ([0-9a-f]{12,})')
 UNKNOWN_RE = re.compile(r"\s*(?:<tool_use_error>)?No task found with ID: ([0-9a-f]{12,})")
+MARKS = ('"async_launched"', '"resumedAgentId"', NOTICE, "Successfully stopped task", "No task found with ID")
 END_STATES = ("completed", "failed", "killed", "cancelled", "error", "stopped")
 HEAD_BYTES = 4096
 PRUNE_DAYS = 7
@@ -68,10 +78,22 @@ HOUSE_RULE = (" The house rule for a wait: the agent writes its state and ends, 
 MIN_WAITS = 3  # fewer waits than this are a pause, not a run
 STATUS_WORD_RE = re.compile(r"(?:cd|date|echo|tasklist|ps|test|\[|Get-Date|Get-Process|Test-Path)(?=\s|$)", re.I)
 FILE_WORD_RE = re.compile(r"(?:cat|tail|head|ls|stat|wc|grep|Get-Content|Get-Item)\s", re.I)
-FILTER_WORD_RE = re.compile(r"(?:tail|head|wc|grep|cut|tr|sort|Select-Object|Select-String)(?=\s|$)", re.I)
+SORT_OUT = r"sort\s(?:[^;|&\n]*\s)?[\"']?-(?:[a-zA-Z]*o|-o)"  # sort -o writes a file
+FILTER_WORD_RE = re.compile(
+    r"(?!" + SORT_OUT + r")(?:tail|head|wc|grep|cut|tr|sort|Select-Object|Select-String)(?=\s|$)", re.I)
 STATUS_FILE_RE = re.compile(r"\.(?:exit|log|pid)\d*(?!\w)", re.I)
 SUBSHELL_RE = re.compile(r"\$\(([^()]*)\)")
 QUIET_RE = re.compile(r"\d?>\s*(?:/dev/null|\$null|&\d)")
+# What a wait command does beside waiting: it writes, builds, or runs a script (one asked for its --status only reads).
+WORK_RE = re.compile(
+    r">|\bdetach\.ps1|" + CMD_POS + r"(?:(?:timeout\s+\S+|nohup|setsid|&|\w+=\S*)\s+)*(?:"
+    r"(?:rm|mv|cp|tee|Set-Content|Add-Content|Out-File|Tee-Object|Remove-Item|Move-Item|Copy-Item|Start-Process"
+    r"|make|cargo|dotnet|npm|npx|\S*gradlew?)(?=\s|$)"
+    r"|" + SORT_OUT + r"|(?:sed|perl)\s(?:[^;|&\n]*\s)?-(?:[a-zA-Z]*i|-in-place)"
+    r"|git\s(?:[^;|&\n]*\s)?(?:add|commit|push|pull|fetch|merge|rebase|reset|checkout|switch|restore|stash|tag"
+    r"|cherry-pick|worktree)(?=\s|$)"
+    r"|(?:(?:python|py|node|bash|sh|powershell|pwsh)[\d.]*(?:\.exe)?\s[^;|&\n]*?)?"
+    r"[^\s;|&]+\.(?:py|sh|ps1|js|mjs|bat|cmd)(?![\w.])(?![^;|&\n]*\s--status\b))", re.I)
 
 
 def log_path():
@@ -124,7 +146,7 @@ def prune_state():
         limit = time.time() - PRUNE_DAYS * 86400
         for name in os.listdir(folder):
             full = os.path.join(folder, name)
-            if name.endswith(".json") and os.path.getmtime(full) < limit:
+            if name.endswith((".json", ".tmp")) and os.path.getmtime(full) < limit:
                 os.remove(full)
     except Exception:
         pass
@@ -135,6 +157,17 @@ def parse_ts(value):
         return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
     except ValueError:
         return None
+
+
+def flat_quotes(text):
+    """The text with the separators and the shell's own words inside its quotes taken out: they are data there."""
+    return QUOTED_RE.sub(
+        lambda quoted: re.sub(r"[;&|<>(){}\n]|\b(?:do|then|else)\b", "_", quoted.group()), text)
+
+
+def does_work(command):
+    """True for a wait command that also writes, builds or launches."""
+    return bool(WORK_RE.search(QUIET_RE.sub("", flat_quotes(command))))
 
 
 def is_wait_command(command):
@@ -159,8 +192,7 @@ def is_status_read(name, data):
     if "$(" in outer or "`" in outer:
         return False
     for text in SUBSHELL_RE.findall(command) + [outer]:
-        # A separator inside quotes is data, and an output thrown away writes nothing.
-        text = QUIET_RE.sub("", QUOTED_RE.sub(lambda quoted: re.sub(r"[;&|<>\n]", "_", quoted.group()), text))
+        text = QUIET_RE.sub("", flat_quotes(text))  # an output thrown away writes nothing
         if ">" in text:
             return False
         for statement in re.split(r"[;\n]|&&|\|\||&", text):
@@ -175,12 +207,18 @@ def is_status_read(name, data):
 
 def waiting_run(calls):
     """(time of its first wait, number of waits) of the run of waits that calls ends in. Status reads neither break
-    the run nor count in it."""
-    first, count = None, 0
+    the run nor count in it. A wait that also works is the first of the run, unless it repeats the wait before it,
+    numbers aside."""
+    waits = []  # newest first
     for name, data, stamp in reversed(calls):
         if name in ("Bash", "PowerShell") and is_wait_command(data.get("command")):
-            first, count = stamp or first, count + 1
+            waits.append((re.sub(r"\d+", "", data["command"]), does_work(data["command"]), stamp))
         elif not is_status_read(name, data):
+            break
+    first, count = None, 0
+    for at, (text, works, stamp) in enumerate(waits):
+        first, count = stamp or first, count + 1
+        if works and waits[at + 1:at + 2] and waits[at + 1][0] != text:
             break
     return first, count
 
@@ -228,8 +266,10 @@ def tail_records(path):
 
 
 def classify_waiting(entry, now, wait):
-    """(reason, minutes) when the agent's own transcript says it only waits, else None. Never raises."""
+    """(reason, minutes) when the agent's own transcript says it only waits, else None. What stands before its start,
+    or before its resume, is over and is not read. Never raises."""
     try:
+        start = entry.get("t0") or 0
         for path in (entry.get("sub"), entry.get("out")):
             if not path or not os.path.isfile(path) or not os.path.getsize(path):
                 continue
@@ -246,10 +286,10 @@ def classify_waiting(entry, now, wait):
                     continue
                 for block in content:
                     if isinstance(block, dict) and block.get("type") == "tool_use":
-                        running = True  # no tool_result is written after it yet
-                        calls.append((block.get("name"), block.get("input") or {}, stamp))
-            if newest is None:
-                newest = os.path.getmtime(path)
+                        if not stamp or stamp >= start:
+                            running = True  # no tool_result is written after it yet
+                            calls.append((block.get("name"), block.get("input") or {}, stamp))
+            newest = max(newest or os.path.getmtime(path), start)
             if now - newest > NOTE_MAX_AGE:
                 return None  # it died with no end record: there is nothing left to stop
             idle = (now - newest) / 60.0
@@ -264,48 +304,115 @@ def classify_waiting(entry, now, wait):
     return None
 
 
-def note_background_waits(record, waits, now):
-    """Reads one delivered task-notification into waits: an agent that says it waits on its own background work
-    enters with the time of the notification, and any other notification of that agent takes it out. Only a record
-    the harness marks as a notification counts, never the same text pasted or printed by a tool."""
-    origin = record.get("origin")
-    content = (record.get("message") or {}).get("content")
-    if not (isinstance(origin, dict) and origin.get("kind") == "task-notification" and isinstance(content, str)
-            and content.lstrip().startswith("<task-notification>")):
-        return
-    for block in content.split("<task-notification>")[1:]:
-        task = re.search(r"<task-id>([0-9a-f]+)</task-id>", block)
-        if not task:
-            continue
-        if BG_WAIT_RE.search(block.split("</summary>")[0]):
-            name = re.search(r'Agent "(.*?)" ', block)
-            waits.setdefault(task.group(1), {"t": parse_ts(record.get("timestamp")) or now,
-                                             "d": " ".join(name.group(1).split()) if name else "?"})
-        else:
-            waits.pop(task.group(1), None)
+def plain_text(content):
+    """The text of a message or of a tool result, whether it is one string or a list of blocks."""
+    if isinstance(content, list):
+        return "\n".join(str(block.get("text") or "") for block in content if isinstance(block, dict))
+    return content if isinstance(content, str) else ""
 
 
-def ended_for_good(line):
-    """Ids whose last task-notification in this line has a terminal status and does not say that the agent waits on
-    its own work. The harness delivers one as a message of its own, or, while the session works, inside a block
-    after a tool result, so the whole line is read. The request log repeats old notices and tells nothing new."""
-    if "<task-notification>" not in line or line.startswith('{"type":"api-request'):
+def harness_notice(record):
+    """(agent id, status, says it waits, agent name, delivered as a message) of the task-notification that the harness
+    wrote in this record, or None. It writes one as an entry of its queue, as a message of its own, as an attachment
+    after a tool result, or in a reminder that closes a tool result and is not in the tool's own output. The same
+    words anywhere else are a copy: printed by a command, pasted, or repeated by the request log or a snapshot."""
+    kind, message, result = record.get("type"), record.get("message"), record.get("toolUseResult")
+    content = message.get("content") if isinstance(message, dict) else None
+    origin, note = record.get("origin"), record.get("attachment")
+    delivered = kind == "user" and isinstance(origin, dict) and origin.get("kind") == "task-notification"
+    text = ""
+    if delivered:
+        text = plain_text(content)
+    elif kind == "queue-operation" and record.get("operation") == "enqueue":
+        text = plain_text(record.get("content"))
+    elif kind == "attachment" and isinstance(note, dict) and note.get("commandMode") == "task-notification":
+        text = plain_text(note.get("prompt"))
+    elif kind == "user" and isinstance(content, list) and NOTICE not in json.dumps(result):
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "tool_result":
+                closing = REMINDER_RE.search(plain_text(block.get("content")))
+                text = closing.group(1) if closing else text
+    if not text.lstrip().startswith(NOTICE):
+        return None
+    head = re.split(r"</summary>|<result>|<event>", text)[0]  # what follows is the agent's own report
+    task, status, name = TASK_RE.search(head), STATUS_RE.search(head), re.search(r'Agent "(.*?)" ', head)
+    if not task:
+        return None
+    return (task.group(1), status.group(1) if status else "", bool(BG_WAIT_RE.search(head)),
+            " ".join(name.group(1).split()) if name else "?", delivered)
+
+
+def gone_tasks(record):
+    """Ids that a TaskStop says it stopped, or of which it says that there is no such task. Only the tool's own answer
+    counts, never the same words printed by a command."""
+    message, result = record.get("message"), record.get("toolUseResult")
+    content = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(content, list) or (isinstance(result, dict) and "task_id" not in result):
         return set()
-    over = {}
-    for block in line.split("<task-notification>")[1:]:
-        found = TASK_RE.search(block)
-        if found:
-            over[found.group(1)] = found.group(2) in END_STATES and not BG_WAIT_RE.search(block.split("</summary>")[0])
-    return {aid for aid, ended in over.items() if ended}
-
-
-def unknown_tasks(record):
-    """Ids of which a tool answered that there is no such task. Only the tool's own error counts, never the same
-    words printed by a command."""
-    content = (record.get("message") or {}).get("content")
-    found = [UNKNOWN_RE.match(str(block.get("content"))) for block in (content if isinstance(content, list) else [])
-             if isinstance(block, dict) and block.get("type") == "tool_result" and block.get("is_error")]
+    found = [(UNKNOWN_RE if block.get("is_error") else STOP_RE).match(plain_text(block.get("content")))
+             for block in content if isinstance(block, dict) and block.get("type") == "tool_result"]
     return {match.group(1) for match in found if match}
+
+
+def agent_name(sub):
+    """The description the harness keeps beside an agent's transcript."""
+    try:
+        with open(sub[:-len(".jsonl")] + ".meta.json", encoding="utf-8") as handle:
+            return " ".join(str(json.load(handle).get("description") or "?").split())
+    except Exception:
+        return "?"
+
+
+def read_record(record, sub_dir, now, live, meta, waits, caps):
+    """Moves what one record of the session tells into the live agents, their meta and the waiting notices. caps are
+    the two maps that hold how often an agent was named."""
+    result = record.get("toolUseResult")
+    result = result if isinstance(result, dict) else {}
+    launched = result.get("agentId") if result.get("status") == "async_launched" else None
+    aid = launched or result.get("resumedAgentId")
+    stamp = parse_ts(record.get("timestamp"))
+    if aid:
+        sub = os.path.join(sub_dir, "agent-" + aid + ".jsonl")
+        name = " ".join(str(result.get("description") or "?").split()) if launched else live.get(aid) or agent_name(sub)
+        live[aid] = name
+        meta[aid] = {"sub": sub, "out": str(result.get("outputFile") or ""), "t0": stamp or now}
+        for held in (waits,) + caps:
+            held.pop(aid, None)
+        return
+    for tid in gone_tasks(record):
+        for held in (live, waits) + caps:
+            held.pop(tid, None)
+    notice = harness_notice(record)
+    if not notice:
+        return
+    aid, status, waiting, name, delivered = notice
+    if aid in live and stamp and stamp < ((meta.get(aid) or {}).get("t0") or 0):
+        return  # it tells of the time before the resume
+    if status in END_STATES:
+        live.pop(aid, None)
+        if not waiting:
+            waits.pop(aid, None)
+    if waiting and delivered:
+        waits.setdefault(aid, {"t": stamp or now, "d": name})
+
+
+def save_state(path, state):
+    """Writes the state beside its place and renames it in one step: a run that is cut leaves the last whole state."""
+    draft = "%s.%d.tmp" % (path, os.getpid())
+    try:
+        with open(draft, "w", encoding="utf-8") as handle:
+            json.dump(state, handle)
+        for tries in range(5):
+            try:
+                os.replace(draft, path)
+                break
+            except PermissionError:  # another program holds the old file open for a moment
+                if tries == 4:
+                    raise
+                time.sleep(0.05)
+    finally:
+        if os.path.isfile(draft):
+            os.remove(draft)
 
 
 def find_waiting(live, meta, waits, sub_dir, now, wait):
@@ -352,7 +459,6 @@ def main():
             except Exception:
                 state = {}
         live = dict(state.get("live") or {})
-        pending = set(state.get("pending") or [])
         offset = int(state.get("offset") or 0)
         meta = dict(state.get("meta") or {})  # per live agent: its transcript, its output file and its start
         waits = dict(state.get("bg") or {})  # agents whose notification says they wait on their own work
@@ -363,55 +469,15 @@ def main():
         sub_dir = os.path.join(os.path.dirname(path), sid, "subagents")
         head = head_digest(path)
         if os.path.getsize(path) < offset or state.get("head") != head:
-            live, pending, offset, meta, waits = {}, set(), 0, {}, {}  # truncated or rewritten in place
+            live, offset, meta, waits = {}, 0, {}, {}  # truncated or rewritten in place
         offset, text = read_new(path, offset)
         for line in text.split("\n"):
-            if '"async_launched"' in line:
-                try:
-                    record = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(record, dict):
-                    continue
-                result = record.get("toolUseResult") or {}
-                if isinstance(result, dict) and result.get("status") == "async_launched" and result.get("agentId"):
-                    aid = result["agentId"]
-                    live[aid] = " ".join(str(result.get("description") or "?").split())
-                    meta[aid] = {"sub": os.path.join(sub_dir, "agent-" + aid + ".jsonl"),
-                                 "out": str(result.get("outputFile") or ""),
-                                 "t0": parse_ts(record.get("timestamp")) or now}
-                    waits.pop(aid, None)
-                continue
-            ends = {tid for tid, st in TASK_RE.findall(line) if st in END_STATES} if "<task-notification>" in line else set()
-            gone = set(STOP_RE.findall(line)) if "Successfully stopped task" in line else set()
-            for tid in ended_for_good(line):
-                waits.pop(tid, None)
-            if '"type":"user"' in line:
-                try:
-                    record = json.loads(line)
-                except ValueError:
-                    record = None
-                if isinstance(record, dict) and record.get("type") == "user":
-                    gone |= unknown_tasks(record)
-                    note_background_waits(record, waits, now)
-                    content = (record.get("message") or {}).get("content")
-                    is_text = isinstance(content, str) or (
-                        isinstance(content, list) and bool(content)
-                        and not any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content))
-                    if is_text:
-                        for tid in pending | ends:
-                            live.pop(tid, None)
-                        pending = set()
-                        continue
-            if ends:
-                pending |= ends
-            for tid in gone:
-                for held in (live, waits, reported, blocks):
-                    held.pop(tid, None)
-        # An end already queued for delivery is an end: the session wakes for it right after this Stop, so the
-        # count at the turn end excludes it (agents-in-flight.py applies the same flush at the end of a transcript).
-        for tid in pending:
-            live.pop(tid, None)
+            if line.startswith('{"type":"api-request') or not any(mark in line for mark in MARKS):
+                continue  # the request log repeats old records and tells nothing new
+            try:
+                read_record(json.loads(line), sub_dir, now, live, meta, waits, (reported, blocks))
+            except Exception:
+                continue  # one record that cannot be read never hides the others
         waits = {aid: info for aid, info in waits.items() if now - info["t"] < NOTE_MAX_AGE}
         waiting = find_waiting(live, meta, waits, sub_dir, now, wait) if wait else []
         meta = {aid: entry for aid, entry in meta.items() if aid in live}
@@ -434,9 +500,8 @@ def main():
         for row in fresh:
             reported[row[0]] = now
             blocks[row[0]] = blocks.get(row[0], 0) + 1
-        with open(state_path, "w", encoding="utf-8") as handle:
-            json.dump({"offset": offset, "head": head, "live": live, "pending": [], "meta": meta,
-                       "reported": reported, "bg": waits, "blocks": blocks}, handle)
+        save_state(state_path, {"offset": offset, "head": head, "live": live, "pending": [], "meta": meta,
+                                "reported": reported, "bg": waits, "blocks": blocks})
         prune_state()
     except Exception:
         return 0

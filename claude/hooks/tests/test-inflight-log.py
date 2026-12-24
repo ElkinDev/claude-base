@@ -52,6 +52,7 @@ def completion_line():
     return compact({
         "type": "user",
         "timestamp": "2026-09-18T10:05:00.000Z",
+        "origin": {"kind": "task-notification"},
         "message": {"content": [{"type": "text", "text": text}]},
     })
 
@@ -206,6 +207,13 @@ class WaitingWatchCase(unittest.TestCase):
         self.parent = os.path.join(self.tmp, SESSION + ".jsonl")
         self.subagents = os.path.join(self.tmp, SESSION, "subagents")
         os.makedirs(self.subagents)
+
+    def again(self):
+        """A clean parent, agent and state for the next case of a loop."""
+        shutil.rmtree(self.state, ignore_errors=True)
+        for path in (self.parent, self.log, os.path.join(self.subagents, "agent-" + WAITING_ID + ".jsonl")):
+            if os.path.exists(path):
+                os.remove(path)
 
     def append(self, path, records):
         with open(path, "a", encoding="utf-8", newline="\n") as handle:
@@ -456,13 +464,6 @@ def unknown_task(minutes_ago, is_error=True):
 class InflightWaitBurstTest(WaitingWatchCase):
     """An agent that polls in bursts is aged by its whole run of waits, and an agent that ended is not named."""
 
-    def again(self):
-        """A clean parent, agent and state for the next case of a loop."""
-        shutil.rmtree(self.state, ignore_errors=True)
-        for path in (self.parent, self.log, os.path.join(self.subagents, "agent-" + WAITING_ID + ".jsonl")):
-            if os.path.exists(path):
-                os.remove(path)
-
     def test_burst_of_polls_is_flagged(self):
         # The real transcript of 2026-12-23, trimmed: three or four poll loops in one message, then eleven minutes of
         # silence, then the next three. The last record of the fixture lands one minute ago.
@@ -597,6 +598,216 @@ class InflightWaitBurstTest(WaitingWatchCase):
         printed = tool_result(0, "grep: No task found with ID: %s. Background agents" % WAITING_ID)
         self.append(self.parent, [printed, unknown_task(0, is_error=False)])
         self.blocked()
+
+
+def enqueued(minutes_ago, text, operation="enqueue"):
+    """The queue's own record of a notice, written when the agent ends and again when the notice leaves the queue."""
+    return {"type": "queue-operation", "operation": operation, "timestamp": iso(minutes_ago), "content": text}
+
+
+def resume(minutes_ago):
+    """What SendMessage answers for an agent that had ended."""
+    said = {"success": True, "message": "Resuming agent a012345", "resumedAgentId": WAITING_ID}
+    return dict(tool_result(minutes_ago, [{"type": "text", "text": json.dumps(said)}]), toolUseResult=said)
+
+
+def printed(minutes_ago, text):
+    """The output of a command, with the fields the harness writes for one."""
+    return dict(tool_result(minutes_ago, text), toolUseResult={"stdout": text, "stderr": "", "interrupted": False})
+
+
+def report(minutes_ago, words, task="b0000000000000bee", says="finished"):
+    """The end notice of another agent, whose report holds these words."""
+    text = end_notice(says).replace(WAITING_ID, task).replace(
+        "</summary>", "</summary>\n<result>Read this:\n%s\nThat is all.</result>" % words)
+    return {"type": "user", "timestamp": iso(minutes_ago), "origin": {"kind": "task-notification"},
+            "message": {"role": "user", "content": text}}
+
+
+class InflightWaitReviewTest(WaitingWatchCase):
+    """The findings of the review of 2026-12-24: work that also sleeps, resumed agents, and notices that are only
+    quoted or printed."""
+
+    def polls(self, *minutes_ago):
+        self.agent([tool_call(POLL, ago) for ago in minutes_ago])
+
+    def test_work_with_a_sleep_is_not_a_wait_run(self):
+        # Nine calls in 17 minutes, each another piece of work with a pause at its end.
+        for work in ("sed -i s/x/%s/ app.py; sleep 5", "sed --in-place s/x/%s/ app.py; sleep 5",
+                     "./gradlew :%s:assembleDebug; sleep 5", "git add %s; sleep 5",
+                     "git -C /w commit -m %s && sleep 5", "rm %s.txt; sleep 5", "mv %s.txt b; sleep 5",
+                     "cp %s.txt b; sleep 5", "ls | tee %s.txt; sleep 5", "echo %s > note.txt; sleep 5",
+                     "sort -o %s.txt b.txt; sleep 5", "python tools/fix.py %s; sleep 5",
+                     "timeout 60 python -I tools/fix.py %s; sleep 5", "bash 'run it.sh' %s; sleep 5",
+                     "for f in %s; do rm $f; sleep 5; done", "X=1 ./run.sh %s; sleep 5",
+                     "powershell -File C:/t/detach.ps1 -Log %s.log; sleep 5",
+                     "Start-Process render.exe %s; Start-Sleep 5", "Set-Content a.txt %s; Start-Sleep 5"):
+            with self.subTest(work=work):
+                self.again()
+                self.spawn()
+                self.agent([tool_call(work % (name * 3), 18 - 2 * at) for at, name in enumerate("abcdefghi")])
+                self.assertIsNone(self.stop())
+        launch = "python render.py > job.log 2>&1 & sleep 5"
+        with self.subTest("a launch starts the run anew, whatever waits stood before it"):
+            self.again()
+            self.spawn(minutes_ago=70)
+            self.polls(60, 50, 40)
+            self.agent([tool_call(launch, 14)])
+            self.polls(12, 1)
+            self.assertIsNone(self.stop())
+        with self.subTest("a launch and then the waits for it is a run"):
+            self.again()
+            self.spawn(minutes_ago=70)
+            self.polls(60, 50, 40)
+            self.agent([tool_call(launch, 20)])
+            self.polls(12, 1)
+            self.assertIn("has waited 20 min (last 3 calls only wait or poll)", self.blocked())
+        # The same command again polls, also with another pause. A status flag, a quoted word and an output thrown
+        # away write and launch nothing.
+        for name, commands in {
+                "the same again": ["python state.py > now.txt; sleep %d" % pause for pause in (60, 90, 120)],
+                "a status script": ["sleep 60; python lock.py --status | tail -%s" % way for way in ("1", "2 a", "3 b")],
+                "a quoted word": ["sleep 60; grep '(rm %s; git commit) > x' job.log" % word for word in "abc"],
+                "a script read": ["sleep 60; grep %s run.sh" % word for word in "abc"],
+                "thrown away": ["sleep 60; ls %s.exit 2>/dev/null" % word for word in "abc"]}.items():
+            with self.subTest(name):
+                self.again()
+                self.spawn()
+                self.agent([tool_call(command, ago) for command, ago in zip(commands, (30, 16, 1))])
+                self.assertIn("has waited 30 min (last 3 calls only wait or poll)", self.blocked())
+
+    def test_resumed_agent_is_watched_from_its_resume(self):
+        with open(os.path.join(self.subagents, "agent-%s.meta.json" % WAITING_ID), "w", encoding="utf-8") as handle:
+            json.dump({"agentType": "bench", "description": "poller"}, handle)
+
+        def ended_then(*records):
+            self.again()
+            self.spawn(minutes_ago=100)
+            self.polls(95, 80, 62)
+            self.append(self.parent, [enqueued(60, end_notice()), notification(60, "finished")] + list(records))
+
+        with self.subTest("its polls since the resume are watched"):
+            ended_then()
+            self.assertIsNone(self.stop())
+            self.assertIn(" 11111111 0 \n", self.log_text())
+            self.append(self.parent, [resume(30)])
+            self.polls(29, 20, 1)
+            self.assertIn("Subagent poller (%s) has waited 29 min (last 3 calls" % WAITING_ID, self.blocked())
+            self.assertIn(" 11111111 1 poller\n", self.log_text())
+        with self.subTest("its polls before the resume count no more"):
+            ended_then(resume(20))
+            self.polls(3, 2, 1)
+            self.assertIsNone(self.stop())
+            self.assertEqual({WAITING_ID: "poller"}, self.read_state()["live"])
+        with self.subTest("its silence starts at the resume"):
+            ended_then(resume(20))
+            self.assertIn("has waited 20 min (idle transcript)", self.blocked())
+        with self.subTest("the old end is delivered after the resume"):
+            self.again()
+            self.spawn(minutes_ago=100)
+            self.append(self.parent, [enqueued(31, end_notice()), resume(30), enqueued(29, end_notice(), "remove"),
+                                      queued(31, end_notice())])
+            self.polls(29, 20, 1)
+            self.assertIn("has waited 29 min (last 3 calls", self.blocked())
+        with self.subTest("its new end counts"):
+            ended_then(resume(30), enqueued(5, end_notice()))
+            self.polls(29, 20, 6)
+            self.assertIsNone(self.stop())
+            self.assertEqual({}, self.read_state()["live"])
+        with self.subTest("an old waiting notice and the notices given before the resume are over"):
+            self.again()
+            self.spawn(minutes_ago=100)
+            self.polls(95, 41)
+            self.append(self.parent, [notification(40, OWN_WORK)])
+            self.blocked()
+            self.append(self.parent, [resume(16)])
+            self.assertIn("has waited 16 min (idle transcript)", self.blocked())
+            self.assertEqual({}, self.read_state()["bg"])
+        with self.subTest("a message to an agent that still runs resumes nothing"):
+            said = {"success": True, "message": "Message queued for delivery to %s at its next tool round." % WAITING_ID}
+            ended_then(dict(tool_result(30, json.dumps(said)), toolUseResult=said))
+            self.assertIsNone(self.stop())
+            self.assertEqual({}, self.read_state()["live"])
+
+    def test_printed_old_end_does_not_clear_a_live_agent(self):
+        end = end_notice()
+        line = compact(queued(50, end))
+        copies = {
+            "a log on the screen": printed(1, "job.log:\n" + end),
+            "a transcript line on the screen": printed(1, line),
+            "a reminder in the middle of an output": printed(1, "a\n%s\nb" % reminder(end)),
+            "an output with nothing but the notice": printed(1, end),
+            "a reminder at the end of an output": printed(1, "a\n" + reminder(end)),
+            "a command that holds it": tool_call("cat <<E\n%s\nE" % end, 1),
+            "a message a person pasted": dict(notification(1, "finished", origin=False)),
+            "a message with text blocks": {"type": "user", "timestamp": iso(1), "message": {
+                "content": [{"type": "text", "text": "look: " + end}]}},
+            "the report of another agent": report(1, end),
+            "the prompt kept as a snapshot": {"type": "attachment", "timestamp": iso(1), "attachment": {
+                "type": "prompt_snapshot", "systemPrompt": [end]}},
+            "a copy in the request log": {"type": "api-request-blob", "message": {"content": reminder(end)}},
+            "an old stop on the screen": printed(1, "Successfully stopped task: %s (poller)" % WAITING_ID),
+            "an old stop in a file": tool_result(1, "12\tSuccessfully stopped task: %s (poller)" % WAITING_ID),
+        }
+        for name, record in copies.items():
+            with self.subTest(copy=name, agent="polls"):
+                self.again()
+                self.spawn()
+                self.polls(30, 20, 1)
+                self.append(self.parent, [record])
+                self.assertIn("has waited 30 min (last 3 calls", self.blocked())
+            with self.subTest(copy=name, agent="waits on its own work"):
+                self.again()
+                self.spawn(minutes_ago=60)
+                self.append(self.parent, [notification(20, OWN_WORK), record])
+                self.assertIn("has waited 20 min (notification", self.blocked())
+
+    def test_quoted_waiting_notice_does_not_name_an_ended_agent(self):
+        waits = end_notice(OWN_WORK)
+        for name, records in {
+                "the report of another agent": [notification(40, "finished"), report(30, waits)],
+                "its own last report": [report(30, waits, task=WAITING_ID)]}.items():
+            with self.subTest(quoted_in=name):
+                self.again()
+                self.spawn(minutes_ago=60)
+                self.append(self.parent, records)
+                self.assertIsNone(self.stop())
+                state = self.read_state()
+                self.assertEqual(({}, {}), (state["live"], state["bg"]))
+        with self.subTest("a waiting agent whose report quotes an end still waits"):
+            self.again()
+            self.spawn(minutes_ago=60)
+            self.append(self.parent, [report(30, end_notice(), task=WAITING_ID, says=OWN_WORK)])
+            self.assertIn("has waited 30 min (notification", self.blocked())
+
+    def test_sort_o_is_a_write(self):
+        for tail, named in (("sort -o src/app.py", False), ("sort -uo src/app.py", False),
+                            ("sort --output=src/app.py", False), ("sort -k 2 '-o' src/app.py", False),
+                            ("sort -u", True), ("sort -k 2 | head -3", True)):
+            with self.subTest(tail=tail):
+                self.again()
+                self.spawn()
+                self.polls(38, 30, 25)
+                self.agent([tool_call("cat job.log | " + tail, 10)])
+                self.polls(9, 8, 1)
+                if named:
+                    self.assertIn("has waited 38 min (last 6 calls", self.blocked())
+                else:
+                    self.assertIsNone(self.stop())
+
+    def test_state_is_replaced_in_one_step(self):
+        self.spawn(minutes_ago=5)
+        self.assertIsNone(self.stop())
+        written = os.stat(self.state_file).st_ino  # a write in place keeps the file's number, a rename brings another
+        left = os.path.join(self.state, "gone.json.77.tmp")  # a run that was cut eight days ago
+        with open(left, "w", encoding="utf-8") as handle:
+            handle.write("{")
+        os.utime(left, (time.time() - 8 * 86400,) * 2)
+        self.append(self.parent, [enqueued(1, end_notice())])
+        self.assertIsNone(self.stop())
+        self.assertNotEqual(written, os.stat(self.state_file).st_ino)
+        self.assertEqual({}, self.read_state()["live"])
+        self.assertEqual([SESSION + ".json"], os.listdir(self.state))
 
 
 if __name__ == "__main__":
