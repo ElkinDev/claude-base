@@ -28,6 +28,9 @@ LOOP = "for i in $(seq 1 50); do [ -f x.done ] && break; sleep 10; done"
 LOCK_WAIT = "for i in $(seq 1 18); do device_lock && break; sleep 30; done"
 # The detached form the reasons name on the system running the tests, and the one they must not name.
 WINDOWS_FORM, POSIX_FORM = "scripts/gate-detach.ps1 -Command", "nohup sh -c '<command>; echo $? > <exit file>' > <log>"
+# An order to wait in a loop, as the kit's texts once gave it; "never poll it in a loop" is not one.
+POLL_ORDER = re.compile(r"poll (?:the exit|each|again)|poll it in foreground|until-loop|loop of at most|a wait loop stays"
+                        r"|under 170 s until", re.IGNORECASE)
 HERE_FORM, OTHER_FORM = (WINDOWS_FORM, POSIX_FORM) if sys.platform.startswith("win") else (POSIX_FORM, WINDOWS_FORM)
 
 
@@ -108,17 +111,21 @@ class Base(unittest.TestCase):
     def assertWaitDenied(self, out):
         reason = self.reason(out)
         self.assertTrue(reason.startswith("A subagent's prompt cache lives 5 minutes"), reason[:80])
-        for part in ("timeout at most 170000", "150 s", HERE_FORM, "exit file"):
-            self.assertIn(part, reason)
-        self.assertNotIn(OTHER_FORM, reason)
+        self.assertIn("send it again with timeout at most 170000", reason)
+        self.assertEndsTheTurn(reason)
         return reason
+
+    def assertEndsTheTurn(self, reason):
+        for part in ("never waits in a loop", "60 s of sleep", "120 s with adb", HERE_FORM, "exit file", "state file",
+                     "end your turn", "resumes you"):
+            self.assertIn(part, reason)
+        self.assertIsNone(POLL_ORDER.search(reason), reason)
+        self.assertNotIn(OTHER_FORM, reason)
 
     def assertMonitorDenied(self, out):
         reason = self.reason(out)
         self.assertTrue(reason.startswith("A subagent may not use Monitor"), reason[:80])
-        for part in ("foreground", "until", "timeout at most 170000", "150 s", HERE_FORM, "exit file"):
-            self.assertIn(part, reason)
-        self.assertNotIn(OTHER_FORM, reason)
+        self.assertEndsTheTurn(reason)
         return reason
 
 
@@ -162,8 +169,8 @@ class Waits(Base):
         self.assertEqual(self.run_hook(self.call(timeout=None)), "")   # the tool default, 120 s
         self.assertEqual(len(self.log_lines()), 3)
 
-    def test_the_poll_the_reasons_prescribe_passes(self):
-        poll = "n=0; until [ -f run.exit ] || [ $n -ge 15 ]; do sleep 10; n=$((n+1)); done; cat run.exit"
+    def test_a_short_loop_passes_once_its_timeout_is_low(self):
+        poll = "n=0; until [ -f app.up ] || [ $n -ge 6 ]; do sleep 10; n=$((n+1)); done; cat app.up"
         self.assertEqual(self.run_hook(self.call(command=poll, timeout=170000)), "")
         self.assertWaitDenied(self.run_hook(self.call(command=poll, timeout=600000)))
 
@@ -402,6 +409,42 @@ class Detach(Base):
                 self.assertNotIn("gate-detach", posix)
                 self.assertIn("FOREGROUND call that returns at once", posix)
                 self.assertIn("exit file", posix)
+
+
+class Texts(unittest.TestCase):
+    """What the kit tells its agents says the same as the two hooks: start it detached, write the state, end the turn."""
+
+    def read(self, *parts):
+        root = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
+        with open(os.path.join(root, *parts), encoding="utf-8") as handle:
+            return handle.read()
+
+    def test_no_agent_definition_orders_a_wait_loop(self):
+        folder = os.path.join(os.path.dirname(os.path.dirname(HERE)), "agents")
+        names = sorted(name for name in os.listdir(folder) if name.endswith(".md"))
+        self.assertIn("implementer.md", names)
+        for name in names:
+            with self.subTest(name=name):
+                self.assertIsNone(POLL_ORDER.search(self.read("claude", "agents", name)))
+
+    def test_the_definitions_that_speak_of_long_work_end_the_turn(self):
+        for name in ("bench.md", "implementer.md", "implementer-light.md", "reviewer.md"):
+            with self.subTest(name=name):
+                text = self.read("claude", "agents", name)
+                self.assertIn("start anything longer detached, with a log, an exit file and a state file that holds the "
+                              "next command, and end your turn with the exit file's path and the time it should finish: "
+                              "a shell of the main session waits and resumes you.", text)
+                self.assertIn("at most 60 s of sleep in one call, 120 s with adb.", text)
+
+    def test_the_270_s_wait_is_for_main_sessions_and_pane_lanes(self):
+        skill = self.read("plugins", "orchestration", "skills", "wave-orchestration", "SKILL.md")
+        for start in ("- Waiting for a mutex", "- No single wait"):
+            line = next(line for line in skill.splitlines() if line.startswith(start))
+            self.assertIn("main session or a pane lane", line)
+        self.assertIn("- A subagent never waits in a loop", skill)
+        for name in ("wait-marker.sh", "wait-marker.ps1"):
+            with self.subTest(name=name):
+                self.assertIn("For a main session or a pane lane, never a subagent", self.read("claude", "tools", name))
 
 
 class Switches(Base):

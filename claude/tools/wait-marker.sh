@@ -8,6 +8,7 @@
 # minute sleeps pays that on every loop. 270 seconds is the five minutes minus thirty for the
 # round trip, which is why it is both the default and the ceiling: a caller that needs longer
 # calls this again on exit 3 instead of asking for one longer sleep.
+# For a main session or a pane lane, never a subagent: that one ends its turn and is resumed.
 #
 # usage: wait-marker.sh <file> [seconds]
 #   exit 0  the file is there, nothing printed

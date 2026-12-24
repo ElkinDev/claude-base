@@ -6,9 +6,9 @@ background, whatever timeout the call asked for. A subagent that waits in one lo
 its whole context on the next turn or, once the call is backgrounded and it stops, sits listed as "waiting on its
 own background work" and wakes the session that launched it, sometimes for hours on work that never ends. A
 Monitor does the same: a subagent that waits on one ends its turn, and each such stop wakes its parent. The cure is
-a bounded foreground poll (a loop of at most 150 s in a call with a timeout of at most 170000 ms), repeated until
-the condition holds, and a detached start (a log and an exit file) for work that must run longer. The deny reasons
-say both, so the agent's next call is the right one.
+a detached start (a log, an exit file and a state file with the next command) and the end of the turn: a shell of the
+main session waits and resumes the agent. The deny reasons say so, in the same sense as guard-wait.py, which refuses
+the waits sent with a shorter timeout.
 
 What is a wait. Only a sleep inside a loop body: a shell for, while or until loop whose body sleeps (or runs
 Windows `timeout /t`), a PowerShell while, for, foreach, until, ForEach-Object or do loop around Start-Sleep, or a
@@ -77,23 +77,21 @@ DETACH_EXAMPLE_WINDOWS = ("the kit clone's scripts/gate-detach.ps1 -Command '<ba
                           "-Log <log>")
 DETACH_EXAMPLE_POSIX = "nohup sh -c '<command>; echo $? > <exit file>' > <log> 2>&1 < /dev/null &"
 DETACH = (
-    "Work that must run longer than 170 s is started detached by a FOREGROUND call that returns at once, with its "
-    "output to a log and its exit code to an exit file (for example %s); then poll the exit file the same bounded "
-    "way, and only when the job will outlast a few polls, end your turn naming the log and the exit file, so the "
-    "session that launched you resumes you once the exit file exists."
+    "Work that must run longer is started detached by a FOREGROUND call that returns at once, with its "
+    "output to a log and its exit code to an exit file (for example %s); then write a state file with the next "
+    "command and end your turn with the exit file's path and the time it should finish: a shell of the main session "
+    "waits and resumes you."
 )
 REASON = (
     "A subagent's prompt cache lives 5 minutes, and the harness moves any subagent call past 180 s to the background "
-    "whatever its timeout, which wakes the session that launched you when you stop. Re-issue this wait with timeout "
-    "at most 170000 and a loop of at most 150 s (for example 15 iterations of sleep 10), then poll again with the "
-    "same bound until the condition holds. Use the full 150 s in each call, since each poll is one turn. "
+    "whatever its timeout, which wakes the session that launched you when you stop. So a subagent never waits in a "
+    "loop: at most 60 s of sleep in one call, 120 s with adb. If this call sleeps no longer than that, send it again "
+    "with timeout at most 170000. "
 )
 MONITOR_REASON = (
     "A subagent may not use Monitor: a subagent that waits on a Monitor ends its turn, and each such stop wakes the "
-    "session that launched you for a full turn. Wait in the foreground instead: poll the exit or log file with a "
-    "bounded until-loop in a Bash call with timeout at most 170000 and a loop of at most 150 s, for example: n=0; "
-    "until [ -f <exit file> ] || [ $n -ge 15 ]; do sleep 10; n=$((n+1)); done; cat <exit file>. Then poll again "
-    "with the same bound until the condition holds. "
+    "session that launched you for a full turn. A subagent never waits in a loop either: at most 60 s of sleep in one "
+    "call, 120 s with adb. "
 )
 
 
