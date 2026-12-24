@@ -1,0 +1,1039 @@
+"""PreToolUse hook (Bash, PowerShell): refuse a subagent's call that only waits, and say what to do instead.
+
+A subagent that sits in a waiting loop holds its context open and pays for it on every poll, while a shell of the main
+session waits for the same exit file at no cost. inflight.py names such an agent after the fact; this hook refuses the
+call itself. On the day before it was written 115 subagents of one session sent 2586 shell calls, and more than one in
+five of them waited for over a minute.
+
+What is refused, in a call of a subagent that is not sent with run_in_background:
+- a call whose sleeps can add up to more than LIMIT seconds (60), or PHONE_LIMIT (120) when it runs adb: one sleep,
+  several, or a loop, counted at its largest number of rounds;
+- a loop with a sleep and no bound this hook can read: `until [ -f x ]; do sleep 2; done`. A bound is a count (a
+  list, seq, a brace range, a counter that the loop raises) or a clock (SECONDS, `date +%s`, Get-Date);
+- a tail -f, Get-Content -Wait, Wait-Process or Wait-Job with no short timeout, and a shell `wait` on the only job of
+  the call when nothing else runs beside it. A `wait` that gathers parallel jobs is work and passes;
+- the third short poll of one agent within POLL_WINDOW seconds (600). A poll is a call that sleeps and otherwise only
+  looks (cat, tail, grep, ls, date, a process list), or one that sleeps LONG_PAUSE seconds (30) or more. A shorter
+  pause beside a command that does something, and any call that runs adb, is no poll: a tap, a pause and a look are
+  steps of work.
+
+A main session, a seat and a session in a terminal pane are never touched: their waits are the design. A subagent is a
+payload with a non-empty agent_id, or a transcript_path inside a `subagents` folder, as in wait-warm.py; agent_type
+alone is a main session started with --agent.
+
+The command is parsed, not searched. Quoted text, comments, a heredoc that is written to a file and the arguments of
+echo or grep are data, so a text that names a sleep passes. What the call hands to another shell is read as a command:
+bash -c, a heredoc fed to bash, eval, ssh, adb shell, powershell -Command. A job in the background counts for nothing,
+and neither does a script file, whose text the call does not hold: a detached start (detach.ps1, nohup ... &) passes.
+A count that cannot be read (a glob, `$(cat list)`, `while read`) is taken as one round, so a pause between two
+downloads passes. Python and node code that sleeps is not read.
+
+Settings and log. GUARD_WAIT_OFF=1 turns the hook off for a session started with it. One line per refusal goes to
+guard-wait.log beside this file (GUARD_WAIT_LOG moves it): time, agent, agent type, tool, kind, seconds and the start of
+the command. The polls of each agent are kept in guard-wait-state/ (GUARD_WAIT_STATE_DIR moves it) for a day. Any error
+exits 0 with no output, so the hook never blocks by accident.
+"""
+import json
+import math
+import os
+import re
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+LIMIT, PHONE_LIMIT = 60, 120
+POLL_WINDOW, POLLS = 600, 2  # the polls an agent may send within the window
+LONG_PAUSE = 30  # a call that sleeps this long is a poll whatever else it does
+ENDLESS = float("inf")
+MAX_STEPS = 20000  # nodes read before the hook gives up and lets the call pass
+
+KEYWORDS = {"do", "done", "then", "elif", "else", "fi", "esac", "}", ";;"}
+SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
+PREFIXES = {"nice", "nohup", "env", "command", "exec", "builtin", "sudo", "setsid", "stdbuf", "winpty", "ionice"}
+DECLARES = {"export", "local", "declare", "typeset", "readonly"}
+LOOKS = {"cat", "tail", "head", "grep", "egrep", "fgrep", "rg", "ls", "stat", "wc", "date", "echo", "printf", "test", "[",
+         "ps", "pgrep", "tasklist", "nvidia-smi", "cut", "sort", "uniq", "tr", "awk", "column", "jq", "nl", "tac",
+         "basename", "dirname", "realpath", "du", "df", "uptime", "sed", "find", "true", "false", ":", "break",
+         "continue", "exit", "return", "cd", "pwd", "set", "shift", "unset", "sleep", "wait", "read", "type", "which",
+         "kill", "netstat", "md5sum", "cmp", "diff"} | DECLARES
+WRITES = {"sed": "-i", "sort": "-o", "find": "-delete", "date": "-s"}  # the flag that makes a look a change
+OPERATORS = re.compile(r";;&|;;|;&|&&|\|\||\|&|&>>|&>|[;&|()\n]")
+REDIRECT = re.compile(r"(?:\d*|\{\w+\})(<<<|<<-|<<|<>|<&|>>|>&|>\||<|>)")
+ASSIGN = re.compile(r"([A-Za-z_]\w*)(\+?)=")
+VARIABLE = re.compile(r"\$\{(\w+)(?::?-([^{}]*))?\}|\$(\w+)")
+UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "": 1}
+
+
+class Unreadable(Exception):
+    """The command is broken or too deep to read; the call passes."""
+
+
+# Reading a POSIX command line: words, operators, heredocs, then the shell's own grammar.
+
+def closing(text, start, opened, closed):
+    """The index of the bracket that closes the one before `start`, quotes and nested brackets skipped."""
+    depth, i = 1, start
+    while i < len(text):
+        char = text[i]
+        if char == "\\":
+            i += 1
+        elif char == "'" and opened == "(":
+            i = text.find("'", i + 1)
+            if i < 0:
+                break
+        elif char == '"':
+            i = double_quote(text, i + 1)
+        elif char == opened:
+            depth += 1
+        elif char == closed:
+            depth -= 1
+            if not depth:
+                return i
+        i += 1
+    raise Unreadable
+
+
+def double_quote(text, i):
+    """The index of the double quote that ends the string starting at `i`."""
+    while i < len(text):
+        if text[i] == "\\":
+            i += 1
+        elif text[i] == '"':
+            return i
+        elif text.startswith("$(", i):
+            i = closing(text, i + 2, "(", ")")
+        i += 1
+    raise Unreadable
+
+
+class Word:
+    """One word of a command: its text without quotes, whether any of it was quoted, and what it runs in $( )."""
+    __slots__ = ("text", "quoted", "runs", "start", "end")
+
+    def __init__(self, start):
+        self.text, self.quoted, self.runs, self.start, self.end = "", False, [], start, start
+
+
+class Mark:
+    """An operator, a redirection (with the heredoc's body once it is read) or an arithmetic or [[ ]] test."""
+    __slots__ = ("kind", "text", "body", "start", "end")
+
+    def __init__(self, kind, text, start, end):
+        self.kind, self.text, self.body, self.start, self.end = kind, text, None, start, end
+
+
+def expansion(text, i, word):
+    """Take the $( ), ${ } or backtick expansion at `i` into the word; the index after it."""
+    if text.startswith("$((", i):
+        end = closing(text, i + 2, "(", ")")
+    elif text.startswith("$(", i):
+        end = closing(text, i + 2, "(", ")")
+        word.runs.append(text[i + 2:end])
+    elif text.startswith("${", i):
+        end = closing(text, i + 2, "{", "}")
+    elif text[i] == "`":
+        end = i + 1
+        while end < len(text) and text[end] != "`":
+            end += 2 if text[end] == "\\" else 1
+        if end >= len(text):
+            raise Unreadable
+        word.runs.append(text[i + 1:end])
+        word.text += "$(" + text[i + 1:end] + ")"
+        return end + 1
+    else:
+        word.text += text[i]
+        return i + 1
+    word.text += text[i:end + 1]
+    return end + 1
+
+
+def read_word(text, i):
+    """The word at `i`, which ends at a blank or an operator."""
+    word = Word(i)
+    size = len(text)
+    while i < size:
+        char = text[i]
+        if char in " \t\r\n;&|()<>":
+            if char in "<>" and text.startswith("(", i + 1) and i == word.start:  # <( ... ): it runs a command
+                end = closing(text, i + 2, "(", ")")
+                word.runs.append(text[i + 2:end])
+                word.text, i = word.text + "/dev/fd/63", end + 1
+                continue
+            break
+        if char == "\\":
+            word.quoted = True
+            if not text.startswith("\n", i + 1):
+                word.text += text[i + 1:i + 2]
+            i += 2
+        elif char == "'":
+            end = text.find("'", i + 1)
+            if end < 0:
+                raise Unreadable
+            word.quoted, word.text, i = True, word.text + text[i + 1:end], end + 1
+        elif char == '"':
+            end = double_quote(text, i + 1)
+            word.quoted, i = True, i + 1
+            while i < end:
+                if text[i] == "\\" and text[i + 1] in '$`"\\\n':
+                    word.text += text[i + 1].replace("\n", "")
+                    i += 2
+                elif text[i] in "$`":
+                    i = expansion(text, i, word)
+                else:
+                    word.text += text[i]
+                    i += 1
+            i = end + 1
+        elif char in "$`":
+            i = expansion(text, i, word)
+        else:
+            word.text += char
+            i += 1
+    word.end = i
+    return word
+
+
+def tokens(text):
+    """The words and marks of a command line. A heredoc's body goes to its mark and is no part of the line."""
+    out, open_docs, i, size = [], [], 0, len(text)
+    fresh = True  # at the place where a command starts
+    while i < size:
+        char = text[i]
+        if char in " \t\r":
+            i += 1
+            continue
+        if text.startswith("\\\n", i):
+            i += 2
+            continue
+        if char == "#":
+            i = text.find("\n", i)
+            if i < 0:
+                break
+            continue
+        if fresh and text.startswith("((", i):
+            end = closing(text, i + 1, "(", ")")
+            if text[end - 1] == ")":
+                out.append(Mark("test", text[i:end + 1], i, end + 1))
+                fresh, i = False, end + 1
+                continue
+        redirect = REDIRECT.match(text, i)
+        if redirect and not text.startswith("(", redirect.end()):
+            mark = Mark("redirect", redirect.group(1), i, redirect.end())
+            i = redirect.end()
+            while i < size and text[i] in " \t":
+                i += 1
+            target = read_word(text, i)
+            i = mark.end = target.end
+            mark.body = target
+            if mark.text in ("<<", "<<-"):
+                open_docs.append((mark, target.text))
+            out.append(mark)
+            continue
+        operator = OPERATORS.match(text, i)
+        if operator:
+            name = operator.group()
+            if name.startswith("&>"):
+                mark = Mark("redirect", ">", i, operator.end())
+                i = operator.end()
+                while i < size and text[i] in " \t":
+                    i += 1
+                mark.body = read_word(text, i)
+                i = mark.body.end
+                out.append(mark)
+                continue
+            out.append(Mark("operator", name, i, operator.end()))
+            i, fresh = operator.end(), True
+            if name == "\n":
+                for mark, tag in open_docs:
+                    body = []
+                    while i < size:
+                        end = text.find("\n", i)
+                        end = size if end < 0 else end
+                        line, i = text[i:end], end + 1
+                        if (line.strip("\t\r") if mark.text == "<<-" else line.rstrip("\r")) == tag:
+                            break
+                        body.append(line)
+                    mark.body = "\n".join(body)
+                open_docs = []
+            continue
+        word = read_word(text, i)
+        if word.end == i:
+            raise Unreadable
+        if text.startswith("(", word.end) and re.fullmatch(r"[A-Za-z_]\w*\+?=", word.text):  # an array: a=(1 2 3)
+            word.end = closing(text, word.end + 1, "(", ")") + 1
+        if fresh and word.text == "[[":
+            end = re.compile(r"\s\]\](?=[\s;&|)]|$)").search(text, i)
+            if not end:
+                raise Unreadable
+            out.append(Mark("test", text[i:end.end()], i, end.end()))
+            i = end.end()
+        else:
+            out.append(word)
+            i = word.end
+        fresh = fresh and not word.quoted and (word.text in KEYWORDS or word.text in (
+            "if", "while", "until", "!", "time", "{", "for") or bool(ASSIGN.match(word.text)))
+    for mark, _ in open_docs:
+        mark.body = ""
+    return out
+
+
+class Parser:
+    """The shell grammar as nested tuples, so that a loop, a branch or a function is read as the shell reads it."""
+
+    def __init__(self, text):
+        self.text, self.items, self.at = text, tokens(text), 0
+
+    def operator(self, *names):
+        item = self.items[self.at] if self.at < len(self.items) else None
+        return isinstance(item, Mark) and item.kind == "operator" and item.text in names
+
+    def keyword(self, *names):
+        item = self.items[self.at] if self.at < len(self.items) else None
+        return isinstance(item, Word) and not item.quoted and item.text in names
+
+    def expect(self, name):
+        if not (self.keyword(name) or self.operator(name)):
+            raise Unreadable
+        self.at += 1
+
+    def lines(self):
+        while self.operator("\n", ";"):
+            self.at += 1
+
+    def program(self):
+        node = self.sequence()
+        if self.at < len(self.items):
+            raise Unreadable
+        return node
+
+    def sequence(self):
+        """Commands up to a word or an operator that closes the construct around them."""
+        parts = []
+        self.lines()
+        while self.at < len(self.items) and not self.keyword(*KEYWORDS) and not self.operator(")", ";;", ";&", ";;&"):
+            node = self.pipeline()
+            behind = self.operator("&")
+            parts.append((node, behind))
+            if self.operator("&", ";", "\n", "&&", "||"):
+                self.at += 1
+                self.lines()
+            elif self.at < len(self.items) and not self.keyword(*KEYWORDS) and not self.operator(")", ";;", ";&", ";;&"):
+                raise Unreadable
+        return ("sequence", parts)
+
+    def pipeline(self):
+        parts = [self.command()]
+        while self.operator("|", "|&"):
+            self.at += 1
+            self.lines()
+            parts.append(self.command())
+        return parts[0] if len(parts) == 1 else ("pipe", parts)
+
+    def slice(self, first, last):
+        """The source of the items from `first` up to `last`, heredoc bodies left out by the item bounds."""
+        return " ".join(self.text[item.start:item.end] for item in self.items[first:last])
+
+    def body(self, opened, closed):
+        self.lines()
+        self.expect(opened)
+        first = self.at
+        node = self.sequence()
+        text = self.slice(first, self.at)
+        self.expect(closed)
+        return node, text
+
+    def command(self):
+        while self.keyword("time", "!"):
+            self.at += 1
+            if self.keyword("-p"):
+                self.at += 1
+        node = self.compound()
+        if node is None:
+            return self.simple()
+        while self.at < len(self.items) and isinstance(self.items[self.at], Mark) and self.items[self.at].kind == "redirect":
+            self.at += 1
+        return node
+
+    def compound(self):
+        if self.at >= len(self.items):
+            raise Unreadable
+        item = self.items[self.at]
+        if isinstance(item, Mark):
+            if item.kind == "test":
+                self.at += 1
+                return ("test",)
+            if self.operator("("):
+                self.at += 1
+                node = self.sequence()
+                self.expect(")")
+                return ("subshell", node)
+            return None
+        if item.quoted:
+            return None
+        if item.text == "{":
+            self.at += 1
+            node = self.sequence()
+            self.expect("}")
+            return node
+        if item.text in ("while", "until"):
+            self.at += 1
+            first = self.at
+            condition = self.sequence()
+            test = self.slice(first, self.at)
+            body, text = self.body("do", "done")
+            return ("loop", item.text, condition, body, test, text)
+        if item.text in ("for", "select"):
+            return self.for_loop()
+        if item.text == "if":
+            self.at += 1
+            parts, branches = [self.sequence()], []
+            self.expect("then")
+            branches.append(self.sequence())
+            while self.keyword("elif"):
+                self.at += 1
+                parts.append(self.sequence())
+                self.expect("then")
+                branches.append(self.sequence())
+            if self.keyword("else"):
+                self.at += 1
+                branches.append(self.sequence())
+            self.expect("fi")
+            return ("branch", parts, branches)
+        if item.text == "case":
+            return self.case()
+        following = self.items[self.at + 1:self.at + 3]
+        if item.text == "function" or (len(following) == 2 and [getattr(mark, "kind", "") for mark in following]
+                                       == ["operator"] * 2 and [mark.text for mark in following] == ["(", ")"]):
+            self.at += item.text == "function"
+            name = self.items[self.at].text
+            self.at += 1
+            if self.operator("("):
+                self.at += 1
+                self.expect(")")
+            self.lines()
+            return ("function", name, self.command())
+        return None
+
+    def for_loop(self):
+        self.at += 1
+        item = self.items[self.at] if self.at < len(self.items) else None
+        self.at += 1
+        if isinstance(item, Mark):  # for ((i=0; i<14; i++))
+            if item.kind != "test":
+                raise Unreadable
+            body, _ = self.body("do", "done")
+            return ("count", item.text, body)
+        words = None
+        self.lines()
+        if self.keyword("in"):
+            self.at += 1
+            words = []
+            while self.at < len(self.items) and isinstance(self.items[self.at], Word):
+                words.append(self.items[self.at])
+                self.at += 1
+        body, _ = self.body("do", "done")
+        return ("for", item.text, words, body)
+
+    def case(self):
+        self.at += 2
+        self.lines()
+        self.expect("in")
+        branches = []
+        self.lines()
+        while not self.keyword("esac"):
+            while not self.operator(")"):
+                self.at += 1
+                if self.at >= len(self.items):
+                    raise Unreadable
+            self.at += 1
+            branches.append(self.sequence())
+            if self.operator(";;", ";&", ";;&"):
+                self.at += 1
+            self.lines()
+        self.expect("esac")
+        return ("branch", [], branches)
+
+    def simple(self):
+        words, redirects = [], []
+        while self.at < len(self.items):
+            item = self.items[self.at]
+            if isinstance(item, Mark):
+                if item.kind != "redirect":
+                    break
+                redirects.append(item)
+            else:
+                words.append(item)
+            self.at += 1
+        if not words and not redirects:
+            raise Unreadable
+        return ("simple", words, redirects)
+
+
+# What a command waits, at most.
+
+class Reader:
+    """The seconds a command can wait, with what it learns on the way: variables, functions, jobs, adb and work."""
+
+    def __init__(self):
+        self.values, self.functions, self.jobs = {}, {}, []
+        self.phone = self.works = False
+        self.endless = ""  # what has no end, for the refusal's text
+        self.steps = self.rounds = self.done = 0
+
+    def forever(self, what):
+        self.endless = self.endless or what
+        return ENDLESS
+
+    def posix(self, text):
+        return self.wait(Parser(text).program())
+
+    def wait(self, node):
+        self.steps += 1
+        if self.steps > MAX_STEPS:
+            raise Unreadable
+        return getattr(self, "do_" + node[0])(*node[1:])
+
+    def do_sequence(self, parts):
+        total = 0
+        for node, behind in parts:
+            if behind:
+                kept, self.endless = self.endless, ""
+                self.jobs += [(self.wait(node), self.done)] * (2 if self.rounds else 1)
+                self.endless, self.works = kept, True
+            else:
+                total += self.wait(node)
+        return total
+
+    def do_pipe(self, parts):
+        return max([self.wait(part) for part in parts])
+
+    def do_subshell(self, node):
+        kept, self.jobs = self.jobs, []
+        try:
+            return self.wait(node)
+        finally:
+            self.jobs = kept
+
+    def do_test(self):
+        return 0
+
+    def do_function(self, name, body):
+        self.functions[name] = body
+        return 0
+
+    def do_branch(self, conditions, branches):
+        return sum([self.wait(part) for part in conditions]) + max([self.wait(part) for part in branches] or [0])
+
+    def once(self, body):
+        self.rounds += 1
+        try:
+            return self.wait(body)
+        finally:
+            self.rounds -= 1
+
+    def do_for(self, name, words, body):
+        items = 0
+        literal = []
+        for word in words or []:
+            size = self.items(word)
+            items += size
+            literal.append(word.text if size == 1 and not VARIABLE.search(word.text) else None)
+        if literal and None not in literal and len(literal) <= 64:  # for s in 10 20 40; do sleep $s
+            total = 0
+            for text in literal:
+                self.values[name] = text
+                total += self.once(body)
+            self.values.pop(name, None)
+            return total
+        self.values.pop(name, None)
+        each = self.once(body)
+        return each * max(items, 1) if each else 0
+
+    def items(self, word):
+        """How many items a word of a for list makes; 1 when it cannot be read."""
+        text = word.text.strip()
+        counted = re.fullmatch(r"\$\(\s*seq\s+([^()|;&]*(?:\(\([^()]*\)\))?[^()|;&]*)\)", text)
+        if counted:
+            numbers = [self.number(part) for part in self.fill(counted.group(1)).replace('"', "").split()
+                       if not re.match(r"-[a-zA-Z]", part)]
+            if not numbers or None in numbers or len(numbers) > 3:
+                return 1
+            first, step = (1 if len(numbers) == 1 else numbers[0]), (numbers[1] if len(numbers) == 3 else 1)
+            return max(0, int((numbers[-1] - first) // step) + 1) if step else 1
+        if word.quoted:
+            return 1
+        spread = re.fullmatch(r"\{(-?\d+)\.\.(-?\d+)(?:\.\.-?(\d+))?\}", self.fill(text))
+        if spread:
+            return abs(int(spread.group(2)) - int(spread.group(1))) // (int(spread.group(3) or 1) or 1) + 1
+        if re.fullmatch(r"\$\{?\w+\}?", text):
+            return len(self.fill(text).split()) or 1
+        return 1
+
+    def do_count(self, test, body):
+        """for ((i=0; i<14; i++))"""
+        each = self.once(body)
+        if not each:
+            return 0
+        start = re.search(r"([A-Za-z_]\w*)\s*=\s*(-?\d+)", test)
+        if start:
+            self.values[start.group(1)] = start.group(2)
+        rounds, _ = self.bounds("while", test, "")
+        return each * rounds if rounds < ENDLESS else self.forever("a loop with a sleep and no bound")
+
+    def do_loop(self, kind, condition, body, test, text):
+        before = dict(self.values)
+        each = self.wait(condition) + self.once(body)
+        after, self.values = self.values, before
+        rounds, seconds = self.bounds(kind, test, text)
+        self.values = after
+        if not each:
+            return 0
+        if re.match(r"\s*(?:\w+=\S*\s+)*read\b(?!.*\s-t)", test):  # as many rounds as the input has lines
+            return each
+        if rounds == seconds == ENDLESS:
+            return self.forever("a loop with a sleep and no bound")
+        return min(each * rounds, max(seconds, 0))
+
+    def bounds(self, kind, test, text):
+        """(the most rounds, the most seconds) of a loop, each ENDLESS when nothing sets it. A bound is a comparison in
+        the condition, or one in the body that leads to break, exit or return."""
+        rounds = seconds = ENDLESS
+        whole = test + "\n" + text
+        operand = r"(\$\(\(.*?\)\)(?!\))|\$\([^()]*\)|\$?\{?[A-Za-z_]\w*(?::?-\w+)?\}?(?:\+\+|--)?|(?:\+\+|--)\w+|-?\d+)"
+        dashed = re.compile(operand + r"\"?\s+-(lt|le|gt|ge|eq|ne)\s+\"?" + operand)
+        signed = re.compile(operand + r"\s*(<=|>=|==|!=|<|>)\s*" + operand)
+        found = []
+        for source, counts in ((test, True), (text, False)):
+            matches = list(dashed.finditer(source))
+            for brackets in re.finditer(r"(?<!\$)\(\((.*?)\)\)", source, re.S):
+                matches += signed.finditer(source, brackets.start(1), brackets.end(1))
+            found += [m.groups() + (counts and kind == "while",) for m in matches
+                      if counts or re.search(r"\b(?:break|exit|return)\b", source[m.end():m.end() + 160])]
+        for left, sign, right, stays in found:
+            if re.fullmatch(r"-?\d+", left):
+                left, right = right, left
+            limit = self.number(right)
+            name = re.search(r"[A-Za-z_]\w*", left)
+            if limit is None or not name:
+                continue
+            clock = r"\bSECONDS\b|\bdate\s+\+%s(?!\w|%)"
+            if re.search(clock, left) or re.search(r"\b%s=[^;\n]*(?:%s)" % (name.group(), clock), whole):
+                seconds = min(seconds, limit - (self.number(left) or 0))
+                continue
+            step = self.step(name.group(), whole)
+            if step:
+                start = self.number(self.values.get(name.group(), "0"))
+                way = abs(limit - (start or 0)) / step
+                last = sign in (("le", "ge", "<=", ">=") if stays else ("gt", "lt", ">", "<"))  # one more, at the bound
+                rounds = min(rounds, math.floor(way) + 1 if last else math.ceil(way))
+        return rounds, seconds
+
+    @staticmethod
+    def step(name, text):
+        """How much a round of the loop adds to a counter or takes from it, or 0 when it does not."""
+        plain = text.replace('"', "")
+        if re.search(r"(?:\+\+|--)%s\b|\b%s(?:\+\+|--)" % (name, name), plain):
+            return 1
+        moved = re.search(r"\b%s\s*[+-]=\s*(\d+)|\b%s=\$(?:\(\(|\(expr)\s*\$?\{?%s\}?\s*[+-]\s*(\d+)" % ((name,) * 3), plain)
+        return int(moved.group(1) or moved.group(2)) if moved else 0
+
+    def fill(self, text):
+        """The text with the variables this command set put in; an unknown one stays as it is written."""
+        def value(match):
+            name = match.group(1) or match.group(3)
+            known = self.values.get(name, match.group(2))
+            return match.group() if known is None else known
+        return VARIABLE.sub(value, text) if "$" in text else text
+
+    def number(self, text):
+        """The value of a number or of shell arithmetic; the clock and SECONDS are 0, so a deadline is its distance."""
+        text = re.sub(r"\$\(\s*date\s+\+%s\s*\)", "0", str(text).replace('"', ""))
+        text = self.fill(text.replace("$((", "((").replace("$SECONDS", "0"))
+        text = re.sub(r"\b(?:SECONDS)\b", "0", text)
+        text = re.sub(r"\b[A-Za-z_]\w*\b", lambda m: self.values.get(m.group(), m.group()), text).strip()
+        if re.fullmatch(r"-?\d+(?:\.\d*)?|-?\.\d+", text):
+            return float(text) if "." in text else int(text)
+        if len(text) > 120 or "**" in text or not re.fullmatch(r"[\d\s+\-*/%()]+", text):
+            return None
+        try:
+            return eval(text.replace("/", "//"), {"__builtins__": {}})  # digits, operators and brackets only
+        except (SyntaxError, ArithmeticError, TypeError):
+            return None
+
+    def assign(self, word):
+        match = ASSIGN.match(word.text)
+        if not match:
+            return False
+        value = word.text[match.end():]
+        number = self.number(value) if re.search(r"\$\(\(|\$\(\s*date|SECONDS", value) else None
+        self.values[match.group(1)] = self.fill(value) if number is None else str(number)
+        return True
+
+    def nested(self, text, phone_shell=False):
+        """The wait of a text that another shell runs: its variables and jobs are its own."""
+        kept = self.values, self.functions, self.jobs, self.rounds
+        self.values, self.functions, self.jobs, self.rounds = dict(self.values), dict(self.functions), [], 0
+        try:
+            return self.posix(text)
+        except Unreadable:
+            if phone_shell:
+                return 0
+            raise
+        finally:
+            self.values, self.functions, self.jobs, self.rounds = kept
+
+    def do_simple(self, words, redirects):
+        total = 0
+        for word in words + [mark.body for mark in redirects if isinstance(mark.body, Word)]:
+            for run in word.runs:
+                total += self.nested(run)
+        while words and self.assign(words[0]):
+            words = words[1:]
+        if not words:
+            return total
+        first = self.fill(words[0].text)
+        arguments = [self.fill(word.text) for word in words[1:]]
+        if not words[0].quoted and words[0].text.startswith("$") and " " in first.strip():  # A="adb -s 1"; $A shell
+            parts = first.split()
+            first, arguments = parts[0], parts[1:] + arguments
+        stdin = next((mark.body.text if isinstance(mark.body, Word) else mark.body for mark in redirects
+                      if mark.text in ("<<", "<<-", "<<<")), None)
+        writes = any(mark.text in (">", ">>", ">|") and mark.body.text.lower() not in ("/dev/null", "nul", "$null")
+                     and not mark.body.text.startswith("&") for mark in redirects)
+        return total + self.run(first, arguments, stdin, writes, words[1:])
+
+    def run(self, name, arguments, stdin, writes, words=()):
+        """The wait of one command from its name and its arguments."""
+        name = re.split(r"[\\/]", name)[-1].lower()
+        name = name[:-4] if name.endswith(".exe") else name
+        if name == "timeout":
+            if any(re.fullmatch(r"//?t", part, re.I) for part in arguments):  # Windows' own: a sleep
+                return next((float(part) for part in arguments if re.fullmatch(r"\d+", part)), 0)
+            while arguments and arguments[0].startswith("-"):
+                arguments = arguments[2 if arguments[0] in ("-k", "-s") else 1:]
+            if len(arguments) < 2:
+                return 0
+            kept, self.endless = self.endless, ""
+            wait, limit = self.run(arguments[1], arguments[2:], stdin, writes), self.duration(arguments[0])
+            if limit and wait > limit:
+                self.endless, wait = kept, limit
+            self.endless = self.endless or kept
+            return wait
+        if name in PREFIXES:
+            while arguments and (arguments[0].startswith("-") or ASSIGN.match(arguments[0])):
+                arguments = arguments[2 if arguments[0] in ("-n", "-u") else 1:]
+            return self.run(arguments[0], arguments[1:], stdin, writes) if arguments else 0
+        if name in self.functions:
+            kept = {key: self.values.get(key) for key in "123456789"}
+            self.values.update(zip("123456789", arguments))
+            body = self.functions.pop(name)  # a function that calls itself is read once
+            wait = self.wait(body)
+            self.functions[name] = body
+            for key, value in kept.items():
+                self.values.pop(key, None) if value is None else self.values.update({key: value})
+            return wait
+        if name in DECLARES:
+            for word in words:
+                self.assign(word)
+        looks = name in LOOKS and not writes and not any(
+            part.startswith(WRITES.get(name, "\0")) for part in arguments)
+        if name in ("powershell", "pwsh"):
+            return self.powershell(arguments, stdin)
+        if not looks:
+            self.works = True
+            self.done += 1
+        if name == "sleep":
+            return sum(self.duration(part) or self.number(part) or 0 for part in arguments)
+        if name == "tail":
+            flags = arguments[:arguments.index("--")] if "--" in arguments else arguments
+            if any(re.fullmatch(r"-[0-9a-eg-zA-EG-Z]*[fF]|--follow(?:=\w+)?", part) for part in flags):
+                return self.forever("a tail -f, which never ends")
+            return 0
+        if name == "wait":
+            return self.gather(arguments)
+        if name == "read":
+            limits = [self.duration(after) for part, after in zip(arguments, arguments[1:]) if part == "-t"]
+            return limits[0] or 0 if limits and stdin is None else 0
+        if name in SHELLS:
+            while arguments and arguments[0].startswith("-"):
+                if re.fullmatch(r"-[a-z]*c", arguments[0]):
+                    return self.nested(arguments[1]) if len(arguments) > 1 else 0
+                if arguments[0] == "-s":
+                    arguments = []
+                    break
+                arguments = arguments[2 if arguments[0] == "-o" else 1:]
+            return self.nested(stdin) if stdin and not arguments else 0
+        if name == "eval":
+            return self.posix(" ".join(arguments))
+        if name == "cmd" and len(arguments) > 1 and re.fullmatch(r"//?c", arguments[0], re.I):
+            return self.nested(" ".join(arguments[1:]), True)
+        if name == "ssh":
+            while arguments and arguments[0].startswith("-"):
+                arguments = arguments[2 if re.fullmatch(r"-[ioplFJbcEmLRDW]", arguments[0]) else 1:]
+            return self.nested(" ".join(arguments[1:]), True)
+        if name == "adb":
+            self.phone = True
+            if "shell" in arguments:
+                return self.nested(" ".join(arguments[arguments.index("shell") + 1:]), True)
+        return 0
+
+    def gather(self, arguments):
+        """The shell's `wait`: it gathers the jobs this call started. With one job and nothing run beside it, the call
+        only waits for that job."""
+        jobs = self.jobs
+        if not arguments:
+            self.jobs = []
+        if len(jobs) == 1 and jobs[0][1] == self.done and not self.rounds:
+            return self.forever("a wait on the only job the call started")
+        return max([wait for wait, _ in jobs] or [0])
+
+    @staticmethod
+    def duration(text):
+        if text in ("infinity", "inf"):
+            return ENDLESS
+        match = re.fullmatch(r"(\d+(?:\.\d*)?|\.\d+)([smhd]?)", text)
+        return float(match.group(1)) * UNITS[match.group(2)] if match else None
+
+    # PowerShell: strings, comments and here-strings are blanked first, then blocks are read by their brackets.
+
+    def powershell(self, arguments, stdin):
+        """The wait of a powershell.exe call: what -Command holds. A script file is not read."""
+        i = 0
+        while i < len(arguments):
+            part = arguments[i].lower()
+            if part in ("-", "-command", "-c") and arguments[i + 1:] in ([], ["-"]):
+                return self.script(stdin or "")
+            if re.fullmatch(r"-c(?:o\w*)?", part):
+                return self.script(" ".join(arguments[i + 1:]))
+            if re.match(r"-(?:f|e(?!x|p))", part) or part.endswith(".ps1"):  # -File, -EncodedCommand
+                break
+            if not part.startswith("-"):
+                return self.script(" ".join(arguments[i:]))
+            i += 2 if re.match(r"-(?:ex|ep|w|v|in|out|cu)", part) else 1
+        self.works = True
+        self.done += 1
+        return 0
+
+    def script(self, text):
+        text = PS_DATA.sub(lambda m: " " if m.group()[0] in "#<" else '""', text)
+        if PS_WORK.search(text):
+            self.works = True
+            self.done += 1
+        for name, value in re.findall(r"\$(\w+)\s*=\s*(-?\d+)\b", text):
+            self.values.setdefault("ps " + name.lower(), value)
+        for name, unit, value in re.findall(r"\$(\w+)\s*=[^;\n]*\.Add(Seconds|Minutes|Hours)\(\s*(\d+)\s*\)", text, re.I):
+            self.values["ps " + name.lower()] = str(int(value) * {"s": 1, "m": 60, "h": 3600}[unit[0].lower()])
+        return self.block(text)
+
+    def block(self, text):
+        self.steps += 1
+        if self.steps > MAX_STEPS:
+            raise Unreadable
+        total, i = 0, 0
+        while True:
+            match = PS_NEXT.search(text, i)
+            if not match:
+                return total
+            found, i = match.lastgroup, match.end()
+            if found == "sleep":
+                total += self.pause(match.group())
+            elif found == "stop":
+                limit = re.search(r"-Timeout\S*\s+(\d+)", match.group(), re.I)
+                total += int(limit.group(1)) if limit else self.forever("a wait on a job or a file that may never end")
+            elif found == "job":
+                i = closing(text, i, "{", "}") + 1
+            elif found == "do":
+                end = closing(text, i, "{", "}")
+                after = re.compile(r"\s*(?:while|until)\s*\(", re.I).match(text, end + 1)
+                if not after:
+                    raise Unreadable
+                last = closing(text, after.end(), "(", ")")
+                total += self.repeat(text[i:end], text[after.end():last])
+                i = last + 1
+            elif found == "each":
+                end = closing(text, i, "{", "}")
+                start = max(text.rfind(mark, 0, match.start()) for mark in ";\n{")
+                total += self.block(text[i:end]) * self.span(text[start + 1:match.start()])
+                i = end + 1
+            else:
+                last = closing(text, i, "(", ")")
+                opened = re.compile(r"\s*\{").match(text, last + 1)
+                if not opened:
+                    continue
+                end = closing(text, opened.end(), "{", "}")
+                body, head = text[opened.end():end], text[i:last]
+                if match.group().lower().startswith("foreach"):
+                    total += self.block(body) * self.span(head)
+                else:
+                    total += self.repeat(body, head)
+                i = end + 1
+
+    @staticmethod
+    def pause(text):
+        number = re.search(r"\s(\d+(?:\.\d+)?)\b", text)
+        if not number:
+            return 0
+        return float(number.group(1)) / (1000 if re.search(r"\s-m", text, re.I) else 1)
+
+    @staticmethod
+    def span(text):
+        spread = re.search(r"(-?\d+)\s*\.\.\s*(-?\d+)", text)
+        return abs(int(spread.group(2)) - int(spread.group(1))) + 1 if spread else 1
+
+    def repeat(self, body, test):
+        each = self.block(body)
+        if not each:
+            return 0
+        rounds = seconds = ENDLESS
+        whole = test + "\n" + body
+        for source, counts in ((test, True), (body, False)):
+            for m in re.finditer(r"(\$\w+|[\w.$()\[\]:-]*?(?:Get-Date\)?|Now|Seconds|Milliseconds))\s*-([lg][te]|eq|ne)\s*"
+                                 r"(\$\w+|\d+)", source, re.I):
+                if not counts and not re.search(r"\b(?:break|exit|return)\b", source[m.end():m.end() + 160], re.I):
+                    continue
+                left, sign, right = m.group(1), m.group(2).lower(), m.group(3)
+                limit = right if right.isdigit() else self.values.get("ps " + right[1:].lower())
+                if limit is None:
+                    continue
+                if not left.startswith("$") or "." in left:
+                    seconds = min(seconds, int(limit) / (1000 if "milli" in left.lower() else 1))
+                    continue
+                name = re.escape(left[1:])
+                moved = re.search(r"\$%s\s*(?:(\+\+|--)|[+-]=\s*(\d+)|=\s*\$%s\s*[+-]\s*(\d+))|(?:\+\+|--)\$%s"
+                                  % (name, name, name), whole, re.I)
+                if moved:
+                    step = int(moved.group(2) or moved.group(3) or 1) or 1
+                    start = int(self.values.get("ps " + left[1:].lower(), 0))
+                    rounds = min(rounds, math.ceil(abs(int(limit) - start) / step) + (sign in ("le", "ge")))
+        if rounds == seconds == ENDLESS:
+            return self.forever("a loop with a Start-Sleep and no bound")
+        return min(each * rounds, seconds)
+
+
+PS_DATA = re.compile(r"@'[ \t]*\r?\n[\s\S]*?\n'@|@\"[ \t]*\r?\n[\s\S]*?\n\"@|<#[\s\S]*?#>|(?<![\w`$])#[^\n]*"
+                     r"|'(?:[^']|'')*'|\"(?:[^\"`]|`[\s\S]|\"\")*\"")
+PS_START = r"(?:(?<=[;|{(}\n=&])|^)\s*"
+PS_NEXT = re.compile(
+    PS_START + r"(?P<sleep>(?:Start-Sleep|sleep)\s[^;|})\n]*)"
+    r"|(?P<stop>\bWait-(?:Process|Job)\b[^;|})\n]*|\b(?:Get-Content|gc|cat|type|Receive-Job)\b[^;|})\n]*\s-Wait\b)"
+    r"|(?P<job>\bStart-(?:Thread)?Job\b[^{;\n]*\{)|(?P<do>\bdo\s*\{)"
+    r"|(?P<each>(?:\bForEach-Object|\bforeach|%)\s*(?:-Process\s*)?\{)"
+    r"|(?P<loop>\b(?:while|for|foreach)\s*\()", re.I)
+PS_WORK = re.compile(r"\b(?:New|Set|Remove|Copy|Move|Add|Rename|Export|Invoke|Stop|Start(?!-Sleep))-\w+|\bOut-File\b"
+                     r"|(?:^|[;|{(\n]\s*)&|\.(?:exe|py|ps1|sh)\b|(?:^|[;|{(\n])\s*(?:python|node|git)\b", re.I)
+
+
+def judge(command, tool):
+    """(what is refused, the seconds, whether it is a poll) of one command; what is refused is "" when nothing is."""
+    reader = Reader()
+    if tool == "PowerShell":
+        seconds = reader.script(command)
+    else:
+        seconds = reader.posix(command)
+    limit = PHONE_LIMIT if reader.phone else LIMIT
+    if seconds == ENDLESS:
+        return reader.endless or "a sleep with no end", seconds, False
+    if seconds > limit:
+        return "up to %d s of sleep, and the limit is %d s" % (math.ceil(seconds), limit), seconds, False
+    return "", seconds, seconds > 0 and not reader.phone and (not reader.works or seconds >= LONG_PAUSE)
+
+
+# The polls of one agent, the refusal and the log.
+
+def third_poll(agent):
+    """True when this agent has sent its polls for the window; otherwise this one is written down. The file is read
+    and written under a lock, since an agent sends several calls in one message."""
+    folder = os.environ.get("GUARD_WAIT_STATE_DIR") or os.path.join(HERE, "guard-wait-state")
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, re.sub(r"[^\w-]", "_", agent)[-80:] + ".txt")
+    lock, now = path + ".lock", time.time()
+    for _ in range(100):
+        try:
+            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            break
+        except OSError:
+            if os.path.exists(lock) and now - os.path.getmtime(lock) > 5:  # left by a hook that was killed
+                os.remove(lock)
+            time.sleep(0.005)
+    else:
+        return False
+    try:
+        times = []
+        if os.path.isfile(path):
+            with open(path, encoding="utf-8") as handle:
+                times = [float(line) for line in handle if now - float(line) < POLL_WINDOW]
+        if len(times) >= POLLS:
+            return True
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.writelines("%f\n" % moment for moment in times + [now])
+        for name in os.listdir(folder):
+            old = os.path.join(folder, name)
+            if now - os.path.getmtime(old) > 86400:
+                os.remove(old)
+        return False
+    finally:
+        os.remove(lock)
+
+
+def detached():
+    """The detached start this machine has: the detach.ps1 of the hook's own home, the kit's script, or nohup."""
+    script = os.path.join(os.path.dirname(HERE), "tools", "detach.ps1").replace("\\", "/")
+    if os.path.isfile(script):
+        return "powershell -NoProfile -File %s -Command '<bash command>; echo $? > <exit file>' -Log <log>" % script
+    if sys.platform.startswith("win"):
+        return "the kit clone's scripts/gate-detach.ps1 -Command '<bash command>; echo $? > <exit file>' -Log <log>"
+    return "nohup sh -c '<command>; echo $? > <exit file>' > <log> 2>&1 < /dev/null &"
+
+
+def refusal(what):
+    return (
+        "Refused: a subagent does not wait, and this call holds %s. Nothing in it ran: send its other commands without "
+        "the wait. Start the job detached if it does not run yet: %s. Then write your state (what is done, what comes next, the exit file) to your state file and end your turn now: "
+        "give the exit file's full path and the time it should finish. A shell of the main session waits for that file "
+        "and you are resumed. Do not send the wait again in another form. Allowed: %d s of sleep in all for an app or a "
+        "page that loads, %d s in a call that runs adb." % (what, detached(), LIMIT, PHONE_LIMIT))
+
+
+def log(data, agent, kind, seconds, command):
+    path = os.environ.get("GUARD_WAIT_LOG") or os.path.join(HERE, "guard-wait.log")
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write("%s agent=%s type=%s tool=%s kind=%s seconds=%s | %s\n" % (
+            time.strftime("%Y-%m-%d %H:%M:%S"), agent, data.get("agent_type") or "?", data.get("tool_name"), kind,
+            "endless" if seconds == ENDLESS else math.ceil(seconds), " ".join(command.split())[:200]))
+
+
+def main():
+    if os.environ.get("GUARD_WAIT_OFF") == "1":
+        return
+    data = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace") or "{}")
+    if not isinstance(data, dict) or data.get("tool_name") not in ("Bash", "PowerShell"):
+        return
+    transcript = str(data.get("transcript_path") or "").replace("\\", "/")
+    if not data.get("agent_id") and "/subagents/" not in transcript:
+        return
+    call = data.get("tool_input")
+    if not isinstance(call, dict) or call.get("run_in_background") or not isinstance(call.get("command"), str):
+        return
+    command = call["command"]
+    if not re.search(r"sleep|wait|tail|timeout|\bread\b", command, re.I):
+        return
+    what, seconds, poll = judge(command, data["tool_name"])
+    kind = "wait"
+    agent = str(data.get("agent_id") or os.path.basename(transcript))
+    if not what and poll and third_poll(agent):
+        what, kind = "the third poll of this agent within ten minutes", "poll"
+    if not what:
+        return
+    try:
+        log(data, agent, kind, seconds, command)
+    except OSError:
+        pass
+    sys.stdout.write(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": refusal(what)}}))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:  # a hook that fails lets the call pass
+        pass
+    sys.exit(0)

@@ -175,6 +175,11 @@
             "type": "command",
             "command": "python \"%USERPROFILE%/.claude/hooks/wait-warm.py\"",
             "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "python \"%USERPROFILE%/.claude/hooks/guard-wait.py\"",
+            "timeout": 10
           }
         ]
       },
@@ -199,6 +204,11 @@
           {
             "type": "command",
             "command": "python \"%USERPROFILE%/.claude/hooks/wait-warm.py\"",
+            "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "python \"%USERPROFILE%/.claude/hooks/guard-wait.py\"",
             "timeout": 10
           }
         ]

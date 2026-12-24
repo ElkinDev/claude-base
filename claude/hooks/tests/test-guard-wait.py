@@ -1,0 +1,362 @@
+"""Tests for claude/hooks/guard-wait.py, the PreToolUse hook that refuses a subagent's waiting call.
+
+    python claude/hooks/tests/test-guard-wait.py
+
+The hook runs the way the harness runs it: a subprocess with the PreToolUse payload on stdin. GUARD_WAIT_LOG and
+GUARD_WAIT_STATE_DIR point into a temporary folder whose name holds a space, so no real log or state is touched. The
+commands under REAL_WAITS and REAL_WORK were sent by subagents on 2026-12-23 and 2026-12-24; only their paths and
+names were made neutral. Exit 0 when every case passes, 1 otherwise.
+"""
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from itertools import count
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+HOOK = os.environ.get("GUARD_WAIT_HOOK") or os.path.join(os.path.dirname(HERE), "guard-wait.py")
+TMP = tempfile.mkdtemp(prefix="guard wait ")
+LOG = os.path.join(TMP, "guard-wait.log")
+STATE = os.path.join(TMP, "state")
+results = []
+agents = count(1)
+
+
+def run(command, tool="Bash", agent=None, raw=None, env=None, **extra):
+    """(exit code, stdout) of the hook for one call; a fresh agent id unless one is named, "" for a main session."""
+    if agent is None:
+        agent = "a%015d" % next(agents)
+    data = {"session_id": "s1", "transcript_path": "C:/x/projects/p/s1.jsonl", "tool_name": tool,
+            "tool_input": dict({"command": command}, **extra.pop("tool_input", {}))}
+    if agent:
+        data.update(agent_id=agent, agent_type="general-purpose")
+    data.update(extra)
+    full = dict(dict(os.environ, GUARD_WAIT_LOG=LOG, GUARD_WAIT_STATE_DIR=STATE), **(env or {}))
+    p = subprocess.run([sys.executable, HOOK], input=raw if raw is not None else json.dumps(data).encode("utf-8"),
+                       capture_output=True, env=full, timeout=30)
+    return p.returncode, p.stdout.decode("utf-8").strip()
+
+
+def reason(out):
+    """The refusal's text, or "" when the call passes."""
+    if not out:
+        return ""
+    answer = json.loads(out)["hookSpecificOutput"]
+    assert answer["hookEventName"] == "PreToolUse" and answer["permissionDecision"] == "deny", out
+    return answer["permissionDecisionReason"]
+
+
+def case(name, ok, detail=""):
+    results.append(bool(ok))
+    print("%s %s%s" % ("PASS" if ok else "FAIL", name, "" if ok else "  " + detail))
+
+
+REAL_WAITS = [
+    # the owner's case of 2026-12-24
+    'cd E:/work/songs; for i in $(seq 1 14); do sleep 10; grep -q "^S23" hear.log && break; done; cat hear.log',
+    "sleep 148; date +%T",
+    "sleep 145; date +%T; cat E:/work/harbour/logs/b.log",
+    "cd E:/work/harbour; until grep -q '^end' logs/sixth.exit || [ $SECONDS -gt 148 ]; do sleep 5; done; "
+    "tail -3 logs/sixth.log",
+    "P=E:/work/film; i=0; while [ $i -lt 14 ] && [ ! -f $P/s04-take4/send.exit ]; do sleep 10; i=$((i+1)); done; "
+    "cat $P/s04-take4/send.exit",
+    'for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do grep -q "^EXIT\\|Error" hear-l5.log && break; sleep 10; done; '
+    "tail -4 hear-l5.log",
+    'while [ "$(date +%H%M)" -lt 0805 ]; do sleep 3; done; cat out.log',
+    "H=E:/work/portraits; for i in $(seq 1 15); do sleep 10; [ $(ls $H/out | grep -c k3) -ge 2 ] && break; done; "
+    "ls -la $H/out | grep k3; tail -4 $H/k3.log | cut -c1-200; cat C:/work/gpu.lock.d/owner.txt; date",
+    "H=E:/work/portraits\npython -I - <<'E'\nimport json\nprint(1)\nE\nfor i in $(seq 1 6); do cat "
+    "C:/work/gpu.lock.d/owner.txt 2>/dev/null && break; sleep 5; done; python -I $H/go.py k3; for i in $(seq 1 12); "
+    "do sleep 10; ls $H/out | grep -q k3 && break; done; tail -4 $H/k3.log | cut -c1-200; date",
+    "python -I - <<'E'\nfrom pathlib import Path\nprint('ALL PASS' if not [] else 'FAIL')\nE\nsleep 140; date +%T",
+    "sed -i 's/18 px a degree, 32 spp)/18 and 14 px a degree, 24 spp; pid in logs\\/draft.pid)/' STATE.md; sleep 100; "
+    'tasklist //FI "PID eq $(cat logs/draft.pid)" //NH; date +%T',
+    "for i in $(seq 14); do sleep 10; tail -1 logs/chain.log | grep -q rc && break; done; tail -3 logs/chain.log",
+]
+REAL_WORK = [
+    "R=E:/work/portraits; sed 's/oil3.py/oil17.py/' $R/go16.py > $R/go17.py; python -I $R/go17.py k17; sleep 2; "
+    "cat $R/k17.log; date",
+    'T=E:/work/toy/tel.py; export MSYS_NO_PATHCONV=1; python -I $T tap "Some name"; sleep 2; python -I $T see | tail '
+    '-6; python -I $T tap "Go on"; sleep 4; python -I $T see',
+    "diff sector.py.ok sector.py | cut -c1-330; timeout 120 python -X utf8 -B sector.py north; sleep 20; "
+    "tail -c 160 E:/work/lots/out/dress.log",
+    "cat >> E:/work/LOOKS.md <<'E'\n21:40 the run waits; next: sleep 300 and look again\nE\nsleep 20; date; "
+    "tail -2 E:/work/_run/logs/run.log",
+    "cat > src/fetch.py <<'E'\nfor k in range(3):\n    try: r = get(u); break\n    except Exception as e: "
+    "print('no', repr(e)[:150]); time.sleep(4)\nE\ntimeout 165 python -I src/fetch.py",
+    "S=0123; for i in 1 2 3; do adb -s $S shell \"date '+%H:%M:%S'; uptime | cut -c1-20\"; [ $i -lt 3 ] && sleep 6; "
+    "done",
+    "cd /e/work/towns && cat > unpack.sh <<'E'\nset -e\necho $1\nE\n( time ( bash unpack.sh one work & bash unpack.sh "
+    "two work & wait ) ) 2>&1 | cut -c1-600",
+    "FF=/c/tools/ffmpeg.exe; for t in t3 t4; do $FF -v error -y -i clips/$t.mp4 -frames:v 1 s/$t-a.png & done; wait\n"
+    "ls -la s",
+    'T=tel.py; for i in 1 2 3 4 5 6 7 8; do o=$(python -I $T see | cut -c1-110); if echo "$o" | grep -q "Glossary"; '
+    'then break; fi; k=$(echo "$o" | grep -oE "Go on|Turn the card" | tail -1); [ -z "$k" ] && { echo "no known key"; '
+    'break; }; python -I $T tap "$k" | cut -c1-40; sleep 3; done',
+    'powershell -NoProfile -Command "\\$a=Get-Process -Id 47996 -ErrorAction SilentlyContinue; if(\\$a){\\$c=\\$a.CPU; '
+    "Start-Sleep 15; \\$a.Refresh(); 'cpu {0:n0}s' -f \\$c} else {'gone'}\"",
+    'grep -n "lock\\|sleep\\|wait" E:/work/night/queue-add.py | head -20 | cut -c1-220',
+    "for i in 1 2 3 4 5 6 7 8; do [ -f $R/out/k17_00001_.png ] && break; sleep 5; done; cat k17.log",
+    "UA=\"Mozilla/5.0 landmark-study\"; sleep 5\ncurl -s -m 40 -A \"$UA\" 'https://example.org/w/api.php?q=Maicao'",
+    "cat > lag.py <<'E'\nprint(1)\nE\n(time python -I mouth.py take.mp4 points.npy) > mouth.log 2>&1 &\n"
+    "python -I lag.py; wait; cat mouth.log",
+]
+WAITS = {
+    "a sleep of 61 s": "sleep 61",
+    "a sleep in minutes": "sleep 2m",
+    "a sleep without end": "sleep infinity",
+    "two sleeps that add up": "sleep 40; tail -1 a.log; sleep 40; tail -1 a.log",
+    "a sleep in a variable": "N=90; sleep $N; cat a.log",
+    "a sleep in arithmetic": "sleep $((60*2)); cat a.log",
+    "a sleep after an array": "a=(1 2 3); sleep 90",
+    "a sleep after a break test on the clock": "S=$(date +%s); while true; do N=$(date +%s); [ $((N-S)) -gt 170 ] && "
+                                               "break; sleep 5; done",
+    "a sleep in a subshell": "( sleep 90 ); cat a.log",
+    "a sleep in a group": "{ sleep 90; }; cat a.log",
+    "a sleep in a substitution": 'x=$(sleep 90; cat a.exit); echo "$x"',
+    "a sleep in a substitution inside quotes": 'echo "rc $(sleep 90; cat a.exit)"',
+    "a sleep after a heredoc": "cat > a.md <<'E'\nnote\nE\nsleep 90",
+    "a sleep in bash -c": "bash -c 'sleep 90; cat a.exit'",
+    "a sleep in bash -lc": 'bash -lc "sleep 90"',
+    "a sleep in eval": "eval 'sleep 90'",
+    "a count that only prints": "n=0; until [ -f a.exit ]; do sleep 5; n=$((n+1)); [ $n -gt 3 ] && echo late; done",
+    "a heredoc that a shell runs": "bash <<'E'\nfor i in $(seq 1 20); do sleep 10; done\nE",
+    "a sleep on another machine": "ssh -p 22 host 'sleep 90; cat a.exit'",
+    "an endless loop": "while true; do [ -f a.exit ] && break; sleep 5; done",
+    "an until loop with no bound": "until [ -f a.exit ]; do sleep 2; done; cat a.exit",
+    "an until loop over lines": "until [ -f a.exit ]\ndo\n  sleep 2\ndone",
+    "a loop on a process": "while kill -0 $PID 2>/dev/null; do sleep 2; done",
+    "a sleep as the condition": "while sleep 5; do grep -q done a.log && break; done",
+    "a count that nothing raises": "n=0; while [ $n -lt 4 ]; do sleep 5; n=$(ls out | wc -l); done",
+    "a counter in brackets": "for ((i=0;i<14;i++)); do sleep 10; done",
+    "a counter in braces": "for i in {1..14}; do sleep 10; done",
+    "a counter with a step": "for i in $(seq 0 10 200); do sleep 10; done",
+    "a counter in a variable": "N=14; for i in $(seq 1 $N); do sleep 10; done",
+    "a counter with a default": "for i in $(seq 1 ${N:-14}); do sleep 10; done",
+    "a counter in double brackets": "n=0; while (( n < 14 )); do sleep 10; (( n++ )); done",
+    "a counter that breaks": "n=0; while :; do sleep 10; n=$((n+1)); [ $n -ge 14 ] && break; done",
+    "a counter that goes down": "n=14; while [ $n -gt 0 ]; do sleep 10; n=$((n-1)); done",
+    "a clock bound": "end=$(( $(date +%s) + 150 )); while [ $(date +%s) -lt $end ]; do sleep 5; done",
+    "a clock difference": "t0=$(date +%s); until [ -f a.exit ] || [ $(( $(date +%s) - t0 )) -gt 150 ]; do sleep 5; done",
+    "SECONDS plus a bound": "end=$((SECONDS+150)); while [ $SECONDS -lt $end ]; do sleep 5; done",
+    "nested loops": "for a in 1 2 3; do for i in 1 2 3 4 5; do sleep 5; done; done",
+    "a loop in an if": "if [ ! -f a.exit ]; then for i in $(seq 1 14); do sleep 10; done; fi",
+    "a loop in a case": "case $x in a) sleep 1;; b) for i in $(seq 1 14); do sleep 10; done;; esac",
+    "a loop in a function that is called": "w() { for i in $(seq 1 $1); do sleep 5; done; }; w 30",
+    "a loop under a long timeout": "timeout 150 bash -c 'until [ -f a.exit ]; do sleep 2; done'",
+    "tail -f": "tail -f a.log",
+    "tail -f into a pipe": "tail -n 5 -f a.log | grep -m1 done",
+    "tail -F": "tail -F a.log",
+    "tail with lines and -f in one flag": "tail -5f a.log",
+    "tail --follow": "tail --follow=name a.log",
+    "tail on a pid": "tail --pid=4711 -f /dev/null",
+    "tail -f under a long timeout": "timeout 150 tail -f a.log",
+    "wait on the one job it started": "bash render.sh > a.log 2>&1 & wait; cat a.log",
+    "wait on a pid": "python render.py > a.log 2>&1 &\nP=$!; wait $P; echo $?",
+    "wait on a sleep in the background": "sleep 90 & wait",
+    "a Windows timeout": "cmd //c timeout /t 90 /nobreak",
+    "a Windows timeout as a word": "timeout.exe /t 90",
+    "PowerShell from Bash": 'powershell -NoProfile -Command "Start-Sleep -Seconds 90; Get-Content a.log"',
+    "a PowerShell loop from Bash": "powershell -Command 'do { Start-Sleep 5 } until (Test-Path a.exit)'",
+    "a comment before it": "# look at the log\nsleep 90",
+    "an unbounded loop with adb": "until adb shell getprop sys.boot_completed | grep -q 1; do sleep 2; done",
+    "a phone round over 120 s": "for i in $(seq 1 13); do adb shell uptime; sleep 10; done",
+    "adb in a word that is only text": "echo adb; sleep 90",
+}
+WORK = {
+    "no sleep": "ls -la; git status",
+    "60 s in one sleep": "sleep 60; cat a.log",
+    "60 s in all": "for i in $(seq 1 12); do sleep 5; [ -f a.exit ] && break; done",
+    "a bounded until loop": "n=0; until [ -f a.exit ] || [ $n -ge 12 ]; do sleep 5; n=$((n+1)); done; cat a.exit",
+    "60 s with the bound's own round": "for ((i=1;i<=12;i+=2)); do sleep 10; done",
+    "a server that is tried and stopped": "npm run dev > a.log 2>&1 & sleep 5; curl -s localhost:3000; kill $!; wait $!",
+    "a loop bounded by SECONDS": "until curl -s localhost:8080 >/dev/null || [ $SECONDS -gt 50 ]; do sleep 1; done",
+    "a loop bounded by the clock": "end=$(( $(date +%s) + 50 )); while [ $(date +%s) -lt $end ]; do sleep 5; done",
+    "a loop under a short timeout": "timeout 50 bash -c 'until [ -f a.exit ]; do sleep 2; done'",
+    "tail -f under a short timeout": "timeout 30 tail -f a.log",
+    "tail of a file whose name ends in f": "tail -n 5 out-f; tail -c 100 -- -f",
+    "a sleep in milliseconds": "sleep 0.5; sleep .3",
+    "a phone round under 120 s": "for i in $(seq 1 11); do adb shell uptime; sleep 10; done",
+    "a phone round by a variable": 'A="adb -s 0123"; for i in $(seq 1 11); do $A shell uptime; sleep 10; done',
+    "a phone round by a path": "for i in $(seq 1 11); do /c/sdk/adb.exe shell uptime; sleep 10; done",
+    "sleep in a quoted text": "git commit -m 'wait: sleep 300 in a loop, for i in $(seq 1 90); do sleep 10; done'",
+    "sleep in an echo": 'echo "then sleep 600"; echo sleep 600; printf "%s" "wait; sleep 900"',
+    "sleep in a grep": "grep -rn 'while true; do sleep 60; done' src | head",
+    "sleep in a comment": "ls  # sleep 600; tail -f a.log\ndate",
+    "sleep in a heredoc": "cat > wait.sh <<'E'\nwhile true; do sleep 60; done\nE\nchmod +x wait.sh",
+    "sleep in a tabbed heredoc": "cat > wait.sh <<-E\n\twhile true; do sleep 60; done\n\tE\nls",
+    "sleep in two heredocs": "cat > a.sh <<A; cat > b.sh <<'B'\nsleep 600\nA\nsleep 600\nB\nls",
+    "sleep in a here-string": "grep -c sleep <<< 'sleep 600; sleep 600'",
+    "a path that holds sleep": "ls sleep/600; cat sleep.log; ./sleep-test 600",
+    "a detached job that waits": "powershell -NoProfile -File C:/kit/tools/detach.ps1 -Command 'while [ ! -f a ]; do "
+                                 "sleep 60; done; echo $? > a.exit' -Log /c/work/a.log",
+    "a detached job named the short way": "powershell -NoProfile -ExecutionPolicy Bypass C:/kit/tools/detach.ps1 "
+                                          "-Command 'cd /c/work; sleep 900; echo $? > a.exit' -Log /c/work/a.log",
+    "a detached job with a pause of its own": "powershell -NoProfile -File C:/kit/tools/detach.ps1 -Command 'cd /c/work; "
+                                              "sleep 900; echo $? > a.exit' -Log /c/work/a.log",
+    "a job in the background": "( sleep 600; echo late ) > /dev/null 2>&1 &\necho started",
+    "nohup in the background": "nohup bash -c 'while true; do sleep 60; done' > a.log 2>&1 < /dev/null & echo $!",
+    "a function nobody calls": "w() { sleep 600; }; type w",
+    "one branch or the other": "if [ -f a ]; then sleep 40; else sleep 50; fi",
+    "one case or the other": "case $1 in a) sleep 40;; *) sleep 50;; esac",
+    "a pause between downloads": "for u in $(cat urls.txt); do curl -sO $u; sleep 2; done",
+    "a pause over lines": "while read -r u; do curl -sO $u; sleep 2; done < urls.txt",
+    "parallel jobs": "for f in *.png; do convert $f $f.jpg & done; wait",
+    "two jobs by pid": "a.sh & A=$!; b.sh & B=$!; wait $A; wait $B",
+    "wait inside a word": "gh pr checks 12 --wait-for x; python wait.py; npm run wait",
+    "xargs": "seq 1 9 | xargs -P4 -I{} python job.py {}",
+    "an unclosed quote": "echo 'sleep 600",
+    "PowerShell that reads": 'powershell -NoProfile -Command "Get-Process | Select-Object -First 3; Start-Sleep 2"',
+}
+PS_WAITS = {
+    "Start-Sleep over 60 s": "Start-Sleep -Seconds 90; Get-Content a.log",
+    "Start-Sleep with no name": "Start-Sleep 61",
+    "Start-Sleep short name": "sleep -s 90",
+    "Start-Sleep in milliseconds": "Start-Sleep -Milliseconds 90000",
+    "do while": "do { Start-Sleep -Seconds 5 } while (-not (Test-Path a.exit))",
+    "do until": "do {\n  Start-Sleep 5\n  $x = Get-Content a.log\n} until ($x -match 'done')",
+    "while": "while (!(Test-Path a.exit)) { Start-Sleep 5 }",
+    "a counter": "for ($i = 0; $i -lt 14; $i++) { if (Test-Path a.exit) { break }; Start-Sleep 10 }",
+    "a counter in while": "$i = 0; while ($i -lt 14) { Start-Sleep 10; $i++ }",
+    "a range": "foreach ($i in 1..14) { Start-Sleep -Seconds 10 }",
+    "a range in a pipe": "1..14 | ForEach-Object { Start-Sleep 10; Get-Content a.log -Tail 1 }",
+    "a range in a short pipe": "1..14 | % { Start-Sleep 10 }",
+    "a clock bound": "$end = (Get-Date).AddMinutes(3); while ((Get-Date) -lt $end) { Start-Sleep 5 }",
+    "Get-Content -Wait": "Get-Content a.log -Wait -Tail 5",
+    "Wait-Process": "Wait-Process -Id 4711",
+    "Wait-Job": "Get-Job | Wait-Job",
+}
+PS_WORK = {
+    "a short sleep": "Start-Sleep -Seconds 50; Get-Content a.log",
+    "a counter under 60 s": "foreach ($i in 1..11) { Start-Sleep -Seconds 5 }",
+    "a clock bound under 60 s": "$end = (Get-Date).AddSeconds(50); while ((Get-Date) -lt $end) { Start-Sleep 5 }",
+    "milliseconds": "for ($i = 0; $i -lt 14; $i++) { Start-Sleep -Milliseconds 300 }",
+    "a text": "Write-Output 'Start-Sleep 600'; \"while (1) { Start-Sleep 60 }\" | Out-File a.txt",
+    "a here-string": "@'\nwhile ($true) { Start-Sleep 60 }\n'@ | Set-Content wait.ps1",
+    "a comment": "Get-Date # Start-Sleep 600\n<# while (1) { Start-Sleep 60 } #>",
+    "a detached job": "& C:\\kit\\tools\\detach.ps1 -Command 'sleep 600; echo $? > a.exit' -Log /c/work/a.log",
+    "Wait-Process with a short timeout": "Wait-Process -Id 4711 -Timeout 30",
+    "a job": "Start-Job { while ($true) { Start-Sleep 60 } }",
+}
+
+# The refusal and the pass, each through the hook as the harness runs it.
+pool = ThreadPoolExecutor(6)  # each case is a process of its own; six at a time keep the suite short
+for number, (command, (code, out)) in enumerate(zip(REAL_WAITS, pool.map(run, REAL_WAITS)), 1):
+    case("real wait %d is refused" % number, code == 0 and reason(out), command[:160])
+for number, (command, (code, out)) in enumerate(zip(REAL_WORK, pool.map(run, REAL_WORK)), 1):
+    case("real work %d passes" % number, code == 0 and not out, reason(out)[:120] + " | " + command[:160])
+for tool, table, refused in (("Bash", WAITS, True), ("Bash", WORK, False), ("PowerShell", PS_WAITS, True),
+                             ("PowerShell", PS_WORK, False)):
+    for (name, command), (code, out) in zip(table.items(), pool.map(partial(run, tool=tool), table.values())):
+        case("%s, %s: %s" % (tool, "refused" if refused else "passes", name), code == 0 and bool(reason(out)) == refused,
+             reason(out)[:120] + " | " + command[:160])
+
+# The text says what to do.
+text = reason(run("sleep 90")[1])
+case("the text names the wait, the detached start, the state and exit files and the turn's end",
+     all(word in text for word in ("90 s", "Nothing in it ran", "detach", "exit file", "state", "end your turn", "time it should finish")),
+     text)
+case("the text is short", 0 < len(text) < 1000, str(len(text)))
+kit = os.path.join(TMP, "kit home")
+os.makedirs(os.path.join(kit, "hooks"))
+os.makedirs(os.path.join(kit, "tools"))
+if os.path.isfile(HOOK):
+    shutil.copy(HOOK, os.path.join(kit, "hooks", "guard-wait.py"))
+open(os.path.join(kit, "tools", "detach.ps1"), "w").close()
+real, HOOK = HOOK, os.path.join(kit, "hooks", "guard-wait.py")
+text = reason(run("sleep 90")[1]) if os.path.isfile(HOOK) else ""
+case("the text names the detach.ps1 of the hook's own home when there is one",
+     os.path.join(kit, "tools", "detach.ps1").replace("\\", "/") in text, text)
+HOOK = real
+
+# Whose call it is.
+wait = "until [ -f a.exit ]; do sleep 5; done"
+case("a main session waits", run(wait, agent="") == (0, ""))
+case("a main session started with --agent waits", run(wait, agent="", agent_type="analyst") == (0, ""))
+case("a subagent named by its transcript is refused",
+     reason(run(wait, agent="", transcript_path="C:\\x\\s1\\subagents\\agent-a1.jsonl")[1]))
+case("a background call passes", run(wait, tool_input={"run_in_background": True}) == (0, ""))
+case("another tool passes", run(wait, tool="Monitor") == (0, ""))
+case("GUARD_WAIT_OFF=1 turns it off", run(wait, env={"GUARD_WAIT_OFF": "1"}) == (0, ""))
+
+# The third poll of one agent within ten minutes.
+look = "sleep 30; tail -2 a.log"
+first, second, third = (run(look, agent="poller") for _ in range(3))
+case("two short polls pass and the third is refused", first == second == (0, "") and "third" in reason(third[1]),
+     str((first, second, third)))
+case("the fourth is refused too", reason(run("sleep 5; cat a.exit", agent="poller")[1]))
+case("another agent's first poll passes", run(look, agent="other") == (0, ""))
+case("a call that does not sleep passes after three polls", run("tail -2 a.log", agent="poller") == (0, ""))
+case("work with a pause passes after three polls",
+     run("python go.py; sleep 3; cat go.log", agent="poller") == (0, ""))
+taps = [run("adb shell input tap 5 5; sleep 3; adb exec-out screencap -p > s.png", agent="phone") for _ in range(5)]
+case("a phone round is never a poll", taps == [(0, "")] * 5, str(taps))
+steps = [run("python tel.py tap Go; sleep 3; python tel.py see", agent="steps") for _ in range(5)]
+case("a step with a pause is never a poll", steps == [(0, "")] * 5, str(steps))
+long = [run("python go.py; sleep 30; tail -2 go.log", agent="long") for _ in range(3)]
+case("a pause of 30 s is a poll whatever runs beside it", long[:2] == [(0, "")] * 2 and "third" in reason(long[2][1]),
+     str(long))
+pause = [run("python go.py; sleep 29; tail -2 go.log", agent="pause") for _ in range(3)]
+case("a pause under 30 s beside work is no poll", pause == [(0, "")] * 3, str(pause))
+ps = [run("Start-Sleep 20; Get-Content a.log -Tail 3", "PowerShell", agent="pspoll") for _ in range(3)]
+case("PowerShell polls count too", ps[:2] == [(0, "")] * 2 and reason(ps[2][1]), str(ps))
+mixed = [run(c, agent="mixed") for c in ("sleep 90", "sleep 90", "sleep 20; date", "sleep 20; date")]
+case("a refused call is not one of the three", [bool(reason(o)) for _, o in mixed] == [True, True, False, False])
+for name in os.listdir(STATE) if os.path.isdir(STATE) else []:
+    if "poller" in name:
+        path = os.path.join(STATE, name)
+        with open(path, encoding="utf-8") as handle:
+            aged = ["%f\n" % (float(line) - 601) for line in handle]
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.writelines(aged)
+case("ten minutes later the agent polls again", run(look, agent="poller") == (0, ""))
+burst = [subprocess.Popen([sys.executable, HOOK], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          env=dict(os.environ, GUARD_WAIT_LOG=LOG, GUARD_WAIT_STATE_DIR=STATE)) for _ in range(6)]
+payload = json.dumps({"agent_id": "burst", "tool_name": "Bash", "tool_input": {"command": look}}).encode()
+for p in burst:
+    p.stdin.write(payload)
+    p.stdin.close()
+said = [p.stdout.read() for p in burst]
+[p.wait() for p in burst]
+case("of six polls sent in one message two pass", sum(not s for s in said) == 2, str(sum(not s for s in said)))
+
+# The log, and errors that never block.
+with open(LOG, encoding="utf-8") if os.path.isfile(LOG) else open(os.devnull) as handle:
+    lines = handle.read().splitlines()
+case("each refusal is one line in the log with its agent and its kind",
+     any("agent=poller" in line and "poll" in line for line in lines) and len(lines) > 40, str(lines[-1:]))
+case("a payload that is no JSON passes", run("", raw=b"{nope") == (0, ""))
+case("a payload that is no object passes", run("", raw=b"[1]") == (0, ""))
+case("a call with no command passes", run(None) == (0, ""))
+case("a command that is no text passes", run(["sleep", "90"]) == (0, ""))
+blocked = os.path.join(TMP, "a file")
+open(blocked, "w").close()
+case("a state folder that cannot be made lets the poll pass",
+     [run(look, agent="nostate", env={"GUARD_WAIT_STATE_DIR": blocked}) for _ in range(3)] == [(0, "")] * 3)
+case("a log that cannot be written still refuses",
+     reason(run("sleep 90", env={"GUARD_WAIT_LOG": os.path.join(blocked, "x.log")})[1]))
+for name, command in {"deep brackets": "(" * 3000 + "sleep 90", "an open loop": "for i in $(seq 1 14); do sleep 10",
+                      "a lone done": "done; sleep 1", "ten thousand quotes": "'\"" * 5000 + " sleep 1"}.items():
+    code, out = run(command)
+    case("broken input exits 0: %s" % name, code == 0)
+
+# Speed: the hook's own work on a long command, without the start of Python.
+if os.path.isfile(HOOK):
+    spec = importlib.util.spec_from_file_location("guard_wait", HOOK)
+    guard = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(guard)
+    long = "cat > a.py <<'E'\n" + "x = 'sleep 600'\n" * 400 + "E\n" + "grep -c 'sleep 9' a.log; " * 200 + "sleep 2"
+    started = time.perf_counter()
+    guard.judge(long, "Bash")
+    took = (time.perf_counter() - started) * 1000
+    case("a command of %d characters is read in under 50 ms" % len(long), took < 50, "%.0f ms" % took)
+
+shutil.rmtree(TMP, ignore_errors=True)
+print("%d of %d passed" % (sum(results), len(results)))
+sys.exit(0 if all(results) else 1)
