@@ -931,7 +931,8 @@ class Video(Base):
         self.assertEqual(tracks, self.languages(copy)[1:])
 
     def test_a_language_that_is_no_language_code_goes(self):
-        for value, left in (("en-US", "en-US"), ("someone's machine", None), ("someone", None)):
+        for value, left in (("en-US", "en-US"), ("zh-Hant-TW", "zh-Hant-TW"), ("someone's machine", None), ("someone", None),
+                            ("my-laptop", None), ("Bob", None)):
             with self.subTest(value):
                 p = self.made("odd.mkv", "-y", *self.SOUND, "-metadata:s:a:0", "language=" + value)
                 self.assertEqual([("audio", value)], self.languages(p))

@@ -159,8 +159,9 @@ PDF_OBJECT_KEYS = ("/Metadata", "/PieceInfo")
 # tags an ffmpeg stream copy keeps that name nothing: the file brand and the generic handler names
 VIDEO_PLAIN_FORMAT_TAGS = {"major_brand", "minor_version", "compatible_brands"}
 VIDEO_PLAIN_HANDLERS = {"", "VideoHandler", "SoundHandler"}
-# what a clear keeps of a language tag: a code (eng, en-US, zh-Hant-TW), since Matroska takes any text there
-LANGUAGE = re.compile(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*")
+# what a clear keeps of a language tag: a code in its written form, language, script and region (eng, en-US,
+# zh-Hant-TW), since Matroska takes any text there
+LANGUAGE = re.compile(r"[a-z]{2,3}(?:-[A-Z][a-z]{3})?(?:-(?:[A-Z]{2}|[0-9]{3}))?")
 # names written inside the streams or in boxes a stream copy drops, matched whole so a frame's random
 # bytes do not read as one: a versioned ffmpeg name, the x264 and x265 notes, a C2PA manifest box
 VIDEO_NOTES = {"x264": re.compile(rb"x264 - core"), "x265": re.compile(rb"x265 \(build"),
