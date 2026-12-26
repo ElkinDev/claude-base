@@ -571,6 +571,167 @@ class Video(Base):
             self.skipTest("this ffmpeg cannot make an x264 clip: " + made.stderr[-200:])
         return p
 
+    def boxes(self, path):
+        """The types of the top-level boxes of an MP4 or MOV, in file order."""
+        data, at, found = read(path), 0, []
+        while at < len(data):
+            size, head = int.from_bytes(data[at:at + 4], "big"), 8
+            if size == 1:
+                size, head = int.from_bytes(data[at + 8:at + 16], "big"), 16
+            self.assertGreaterEqual(size, head, "%s: box at byte %d" % (path, at))
+            found.append(data[at + 4:at + 8].decode("latin-1"))
+            at += size
+        return found
+
+    def index_in_front(self, path):
+        found = self.boxes(path)
+        self.assertEqual((1, 1), (found.count("moov"), found.count("mdat")), found)
+        return found.index("moov") < found.index("mdat")
+
+    def packets(self, path, *flags):
+        """One line a packet, of every stream: its stream, times, size and the SHA-256 of its bytes."""
+        out = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-map", "0", "-c", "copy"] + list(flags)
+                             + ["-f", "framehash", "-hash", "sha256", "-"],
+                             capture_output=True, text=True, check=True).stdout
+        return [line for line in out.splitlines() if not line.startswith("#")]
+
+    def made(self, name, *flags):
+        """A generated clip of one second; bitexact, so nothing in its frames names ffmpeg."""
+        p = self.path(name)
+        made = subprocess.run(["ffmpeg", "-v", "error"] + list(flags)
+                              + ["-flags:v", "+bitexact", "-flags:a", "+bitexact", p], capture_output=True, text=True)
+        self.assertEqual(0, made.returncode, made.stderr[-300:])
+        return p
+
+    PICTURE = ("-f", "lavfi", "-i", "testsrc=size=64x64:rate=10:duration=1")
+    SOUND = ("-f", "lavfi", "-i", "sine=duration=1", "-c:a", "aac")
+    FRONT = ("-movflags", "+faststart")
+
+    def assert_cleared_with_the_index_in_front(self, p, *flags):
+        before = self.packets(p, *flags)
+        done = run(p)
+        self.assertEqual((0, ""), (done.returncode, done.stderr))
+        self.assertIn("cleared ", done.stdout)
+        self.assertTrue(self.index_in_front(p), self.boxes(p))
+        self.assertEqual(before, self.packets(p, *flags))
+        after = read(p)
+        done = run("--check", p)
+        self.assertEqual((0, ""), (done.returncode, done.stdout))
+        self.assertEqual(0, run(p).returncode)
+        self.assertEqual(after, read(p))  # a second clear finds nothing and writes nothing
+
+    def test_a_cleared_mp4_has_its_index_in_front_wherever_it_was_and_keeps_its_packets(self):
+        for name, front, flags in (("front.mp4", True, self.FRONT), ("end.mp4", False, ())):
+            with self.subTest(name):
+                p = self.clip(name, "-flags:a", "+bitexact", *flags)
+                self.assertEqual(front, self.index_in_front(p))
+                # x264's SEI note is all a clear takes out of the packets, so it goes from both sides; the filter
+                # also writes start codes where an MP4 has lengths, the same on each side
+                no_note = ("-bsf:v", "filter_units=remove_types=6")
+                streams = [line.split(",")[0] for line in self.packets(p, *no_note)]
+                self.assertEqual((10, 45), (streams.count("0"), streams.count("1")))
+                self.assert_cleared_with_the_index_in_front(p, *no_note)
+
+    def test_an_encoder_tag_alone_goes_and_every_packet_is_the_one_it_was(self):
+        for name, front, flags in (("front.mp4", True, self.FRONT), ("end.mp4", False, ())):
+            with self.subTest(name):
+                p = self.made(name, *self.PICTURE, *self.SOUND, "-c:v", "mpeg4", *flags)
+                self.assertEqual(front, self.index_in_front(p))
+                self.assertIn(": names format encoder, stream 0 encoder", run("--check", p).stdout)
+                self.assert_cleared_with_the_index_in_front(p)
+
+    def test_a_cleared_m4a_or_m4v_has_its_index_in_front_and_keeps_its_packets(self):
+        for name, source in (("sound.m4a", self.SOUND), ("picture.m4v", self.PICTURE + ("-c:v", "mpeg4")),
+                             ("LOUD.M4A", self.SOUND)):
+            for front, flags in ((True, self.FRONT), (False, ())):
+                with self.subTest(name, front=front):
+                    p = self.made(("front-" if front else "end-") + name, *source, *flags, "-metadata", "title=draft")
+                    self.assertEqual(front, self.index_in_front(p))
+                    self.assert_cleared_with_the_index_in_front(p)
+
+    def test_the_copy_a_clear_makes_of_a_mov_has_its_index_in_front(self):
+        # ffmpeg writes a vendor field on the tracks of a .mov, which the check names, so the copy is read before that
+        scrub = staged_tool()
+        for name, front, flags in (("front.mov", True, self.FRONT), ("end.mov", False, ())):
+            with self.subTest(name):
+                p = self.made(name, *self.PICTURE, *self.SOUND, "-c:v", "mpeg4", *flags)
+                self.assertEqual(front, self.index_in_front(p))
+                copy = self.path("copy-" + name)
+                scrub.video_scrub(p, copy)
+                self.assertTrue(self.index_in_front(copy), self.boxes(copy))
+                self.assertEqual(self.packets(p), self.packets(copy))
+
+    def clean_pair(self):
+        """The same clean clip twice: its index at the end, and in front by the command the note gives."""
+        end = self.made("clean-end.mp4", *self.PICTURE, "-c:v", "mpeg4", "-fflags", "+bitexact", "-metadata:s:v",
+                        "encoder=")
+        front = self.path("clean-front.mp4")
+        subprocess.run(["ffmpeg", "-v", "error", "-i", end, "-map", "0", "-c", "copy", "-fflags", "+bitexact",
+                        "-movflags", "+faststart", front], check=True, capture_output=True)
+        self.assertEqual((False, True), (self.index_in_front(end), self.index_in_front(front)))
+        return end, front
+
+    def test_a_clean_mp4_stays_byte_for_byte_wherever_its_index_is(self):
+        for p in self.clean_pair():
+            with self.subTest(os.path.basename(p)):
+                before = read(p)
+                done = run(p)
+                self.assertEqual((0, "", ""), (done.returncode, done.stdout, done.stderr))
+                self.assertEqual(before, read(p))
+
+    def test_a_check_notes_a_clean_file_with_its_index_at_the_end_and_still_exits_0(self):
+        end, front = self.clean_pair()
+        done = run("--check", front)
+        self.assertEqual((0, "", ""), (done.returncode, done.stdout, done.stderr))
+        before = read(end)
+        for ext in (".mp4", ".m4v", ".mov", ".m4a"):
+            with self.subTest(ext):
+                p = self.path("same-bytes" + ext)
+                shutil.copy(end, p)
+                done = run("--check", p)
+                self.assertEqual((0, ""), (done.returncode, done.stderr))
+                self.assertEqual([p + ": clean; note, its index is at the end, so a phone or a browser starts it late "
+                                  "(ffmpeg -map 0 -c copy -fflags +bitexact -movflags +faststart moves it to the front)"],
+                                 done.stdout.splitlines())
+                self.assertEqual(before, read(p))
+
+    def test_a_named_file_gets_its_names_line_alone_and_a_note_beside_it_changes_no_exit_code(self):
+        end, _ = self.clean_pair()
+        named = self.clip("named.mp4", "-flags:a", "+bitexact")
+        self.assertFalse(self.index_in_front(named))
+        done = run("--check", end, named)
+        self.assertEqual(1, done.returncode)
+        lines = done.stdout.splitlines()
+        self.assertEqual(2, len(lines), lines)
+        self.assertIn(end + ": clean; note", lines[0])
+        self.assertIn(named + ": names format title", lines[1])
+        self.assertNotIn("note, its index", lines[1])
+
+    def test_a_file_whose_boxes_do_not_all_fit_still_checks_clean(self):
+        end, _ = self.clean_pair()
+        plain = read(end)
+        at = plain.index(b"\x00\x00\x00\x08free")  # the eight spare bytes ffmpeg leaves for a mdat of 4 GB or more
+        self.assertEqual(b"mdat", plain[at + 12:at + 16])
+        size = int.from_bytes(plain[at + 8:at + 12], "big") + 8
+        long_mdat = plain[:at] + b"\x00\x00\x00\x01mdat" + size.to_bytes(8, "big") + plain[at + 16:]
+        # two raw streams under a movie's name: their first bytes read as the size of a box, of 2^63 bytes or more
+        # in one, and in the other of 435 bytes, with the zero stuffing MPEG allows where the next box would start
+        h264 = read(self.made("raw.264", *self.PICTURE, "-c:v", "libx264", "-bsf:v", "filter_units=remove_types=6"))
+        self.assertEqual((b"\x00\x00\x00\x01", True), (h264[:4], h264[8] >= 0x80))
+        mpeg = read(self.made("raw.m1v", *self.PICTURE, "-c:v", "mpeg1video", "-r", "25"))
+        self.assertEqual(b"\x00\x00\x01\xb3", mpeg[:4])
+        for what, data, note in (("four zero bytes after the index", plain + b"\x00" * 4, True),
+                                 ("a 64 bit size", long_mdat, True),
+                                 ("raw H.264", h264, False),
+                                 ("raw MPEG-1", mpeg[:12] + b"\x00" * 600 + mpeg[12:], False)):
+            with self.subTest(what):
+                odd = self.path("odd.mp4")
+                with open(odd, "wb") as f:
+                    f.write(data)
+                done = subprocess.run([sys.executable, "-I", TOOL, "--check", odd], capture_output=True, text=True,
+                                      timeout=60)
+                self.assertEqual((0, note), (done.returncode, "note, its index" in done.stdout), done.stdout)
+
     def test_encoder_tags_and_the_x264_note_go_and_every_frame_stays(self):
         p = self.clip("clip.mp4", "-flags:a", "+bitexact")
         self.assertIn(b"x264 - core", read(p))

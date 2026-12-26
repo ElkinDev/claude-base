@@ -55,6 +55,8 @@ Office document leaves with its core properties cleared. It covers every kind th
         ffmpeg and ffprobe on PATH. A name written inside the frames is out of a stream copy's
         reach (ffmpeg's own AAC encoder writes one unless the encode took -flags +bitexact, x265
         writes one unless it took -x265-params info=0): such a file is refused and left as it is.
+        A cleared MP4, MOV, M4A or M4V has its index (moov) in front of the media, wherever it was, so
+        a phone or a browser starts it before the whole file arrives; the move changes no packet.
   .ttf .otf .woff .woff2  in each version record (name ID 5, every platform), what follows "Version" and its
         number (a build tool's name, such as ";gftools[0.9.28]"), cut; the tables a font tool leaves (FFTM,
         PfEd, TTFA, DSIG, Debg, the VTT sources TSI0 to TSIB, a meta table with tags beyond dlng and slng) and a
@@ -78,7 +80,9 @@ it did not open.
 
     python meta-scrub.py <file or folder>...           # clear in place, one line per file changed
     python meta-scrub.py --check <file or folder>...   # change nothing; one line per file that still
-                                                       # names something or could not be read
+                                                       # names something or could not be read, and
+                                                       # a note for a clean MP4, MOV, M4A or M4V
+                                                       # with its index at the end (exit code as is)
     python meta-scrub.py --font-proof <original> <copy>  # exit 0 when the copy is the original but for
                                                        # what a clear changes; 3 and PROOF REFUSED <tag> <field>
 
@@ -2071,11 +2075,33 @@ def video_check(path):
     return found + ["note " + n for n in video_notes(path) if not any(n in f for f in found)]
 
 
+def index_last(path):
+    """True when the index (moov) of an MP4 or MOV stands after its media (mdat), never for another kind. Only the
+    top-level box headers are read, and one that does not fit ends the walk: this is a note, no reason to refuse."""
+    at, end, media = 0, os.path.getsize(path), False
+    with open(path, "rb") as f:
+        while at < end:
+            f.seek(at)
+            head = f.read(16)
+            size, box = int.from_bytes(head[:4], "big"), head[4:8]
+            if box == b"moov":
+                return media
+            if size == 1:
+                size = int.from_bytes(head[8:], "big")
+            if size < 8:  # 0 is a box that runs to the end of the file
+                return False
+            media = media or box == b"mdat"
+            at += size
+    return False
+
+
 def video_scrub(path, tmp):
     probe = video_probe(path)
+    # +faststart puts the index of an MP4 or MOV in front: ffmpeg writes it last unless told, and a player then
+    # waits for the whole file. The WebM and MKV muxer has no such flag and ffmpeg passes over it
     command = [tool("ffmpeg"), "-v", "error", "-y", "-i", path, "-map", "0", "-map_metadata", "-1",
                "-map_chapters", "-1", "-c", "copy", "-fflags", "+bitexact", "-flags:v", "+bitexact",
-               "-flags:a", "+bitexact"]
+               "-flags:a", "+bitexact", "-movflags", "+faststart"]
     for stream in probe.get("streams", []):
         index = stream.get("index")
         if stream.get("codec_name") == "h264":
@@ -2190,6 +2216,9 @@ def main(argv):
                 if found:
                     named += 1
                     print("%s: names %s" % (path, ", ".join(found)))
+                elif kind(path) in VIDEO and index_last(path):
+                    print("%s: clean; note, its index is at the end, so a phone or a browser starts it late (ffmpeg "
+                          "-map 0 -c copy -fflags +bitexact -movflags +faststart moves it to the front)" % path)
             else:
                 found = scrub(path)
                 if found:
