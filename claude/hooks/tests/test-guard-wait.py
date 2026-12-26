@@ -37,7 +37,8 @@ def run(command, tool="Bash", agent=None, raw=None, env=None, **extra):
     if agent:
         data.update(agent_id=agent, agent_type="general-purpose")
     data.update(extra)
-    full = dict(dict(os.environ, GUARD_WAIT_LOG=LOG, GUARD_WAIT_STATE_DIR=STATE), **(env or {}))
+    full = dict(dict(os.environ, GUARD_WAIT_LOG=LOG, GUARD_WAIT_STATE_DIR=STATE, GUARD_WAIT_SETTINGS=os.path.join(TMP, "none.json")),
+                **(env or {}))
     p = subprocess.run([sys.executable, HOOK], input=raw if raw is not None else json.dumps(data).encode("utf-8"),
                        capture_output=True, env=full, timeout=30)
     return p.returncode, p.stdout.decode("utf-8").strip()
@@ -658,6 +659,192 @@ for p in burst:
 said = [p.stdout.read() for p in burst]
 [p.wait() for p in burst]
 case("of six polls sent in one message two pass", sum(not s for s in said) == 2, str(sum(not s for s in said)))
+
+# WaitProgramTest: the wait programs that guard-wait.json names.
+SETTINGS = os.path.join(TMP, "guard-wait.json")
+with open(SETTINGS, "w", encoding="utf-8") as handle:
+    json.dump({"programs": [{"name": "wait-file.py", "until": "--until", "clock": "%Y%m%d%H%M%S"},
+                            {"name": "wait-minute.py", "until": "--until", "clock": "%Y%m%d%H%M"},
+                            {"name": "wait-hour.py", "until": "--at", "clock": "%H:%M"},
+                            {"name": "*-hold.sh", "seconds": "--seconds"}]}, handle)
+
+
+def waits(command, settings=SETTINGS, **more):
+    """run() with a settings file in place."""
+    return run(command, env={"GUARD_WAIT_SETTINGS": settings}, **more)
+
+
+def until(ahead, form="%Y%m%d%H%M%S"):
+    """The clock that many seconds from now, as a wait program takes it."""
+    return time.strftime(form, time.localtime(time.time() + ahead))
+
+
+def transcript(agent, *contexts, tail=0):
+    """Write the transcript of an agent whose turns carried these context tokens; the path of its main session's."""
+    folder = os.path.join(TMP, "projects", "s1", "subagents")
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, "agent-%s.jsonl" % agent), "w", encoding="utf-8") as handle:
+        for tokens in contexts:
+            handle.write(json.dumps({"type": "assistant", "message": {"usage": {
+                "input_tokens": 3, "cache_read_input_tokens": tokens - 1003, "cache_creation_input_tokens": 1000}}}) + "\n")
+            handle.write(json.dumps({"type": "user", "message": {"content": "x" * tail}}) + "\n")
+    return os.path.join(TMP, "projects", "s1.jsonl")
+
+
+near = "python -I tools/wait-file.py --until %s --all a.exit; tail -2 a.log"
+three = [waits(near % until(200), agent="waiter") for _ in range(3)]
+case("WaitProgramTest: two waits of up to 240 s pass and the third is refused",
+     three[:2] == [(0, "")] * 2 and "third wait" in reason(three[2][1]), str(three))
+text = reason(waits("cd C:/work; " + near % until(2400), agent="long wait")[1])
+case("WaitProgramTest: a longer wait is refused at once, and the short text says what to do instead",
+     all(part in text for part in ("s of waiting, and the limit is 240 s", "exit file", "hour", "end your turn", "main session waits"))
+     and len(text) < 700, text)
+case("WaitProgramTest: the refused one is none of the two",
+     [waits(near % until(200), agent="long wait") for _ in range(2)] == [(0, "")] * 2)
+for name, command in {
+        "an option with seconds": "bash tools/job-hold.sh --seconds 900", "the value behind =": "bash job-hold.sh --seconds=900",
+        "seconds as arithmetic": "bash job-hold.sh --seconds $((60 * 9))", "minutes": "bash job-hold.sh --seconds 9m",
+        "date moves the clock": "python wait-file.py --until $(date -d '+9 min' +%Y%m%d%H%M%S) --all a.exit",
+        "date in a variable": "T=$(date -d '+9 minutes' +%Y%m%d%H%M%S); python wait-file.py --until \"$T\"",
+        "date as macOS moves it": "python3 wait-file.py --until $(date -v+9M +%Y%m%d%H%M%S)",
+        "a clock with no date": "python wait-hour.py --at " + until(1800, "%H:%M"),
+        "a clock in minutes": "python wait-minute.py --until " + until(1800, "%Y%m%d%H%M"),
+        "flags of python": "python -I -X utf8 -B tools/wait-file.py --until " + until(600),
+        "a program that starts itself": "./tools/wait-file.py --until=" + until(600),
+        "a command in a variable": 'W="python -I C:/work/tools/wait-file.py"; $W --until ' + until(600),
+        "another shell": "bash -c 'python wait-file.py --until %s'" % until(600),
+        "a wait on its job": "python wait-file.py --until %s & wait" % until(600),
+        "two waits in a row": "python wait-file.py --until %s; python wait-file.py --until %s" % (until(150), until(420)),
+        "seconds twice": "bash a-hold.sh --seconds 150; bash b-hold.sh --seconds 150"}.items():
+    said = waits(command)
+    case("WaitProgramTest: refused: %s" % name, "limit is 240 s" in reason(said[1]), str(said))
+text = reason(waits("until [ -s a.exit ]; do python wait-file.py --until $LATER; done")[1])
+case("WaitProgramTest: refused: a loop with no bound around it", "no bound" in text, text)
+for name, command in {"a Windows path": "python -I C:\\work\\tools\\wait-file.py --until %s --all a.exit" % until(600),
+                      "a program called by its path": "& 'C:\\work\\wait-file.py' --until " + until(600)}.items():
+    case("WaitProgramTest: refused in PowerShell: %s" % name, "limit is 240 s" in reason(waits(command, tool="PowerShell")[1]))
+for name, command in {
+        "a timeout ends it": "timeout 58 python wait-file.py --until " + until(900),
+        "the same clock twice": "python wait-file.py --until {0} --all a; python wait-file.py --until {0} --all b".format(until(200)),
+        "a near clock of date": "python wait-file.py --until $(date -d '+2 min' +%Y%m%d%H%M%S)"}.items():
+    case("WaitProgramTest: passes once: %s" % name, waits(command) == (0, ""))
+far = near % until(9000)
+for name, command in {
+        "started detached": "nohup python wait-file.py --until %s > w.log 2>&1 &" % until(9000),
+        "read, not run": "cat tools/wait-file.py; grep -n until wait-file.py; echo " + far, "compiled": "python -m py_compile tools/wait-file.py",
+        "its help": "python tools/wait-file.py --help", "a clock that has passed": near % until(-90),
+        "an hour that has passed": "python wait-hour.py --at " + until(-120, "%H:%M"),
+        "a name in a text": "cat > next.txt <<'EOF'\n%s\nEOF" % far, "another program": far.replace("wait-file", "run-file")}.items():
+    said = [waits(command, agent="no wait " + name) for _ in range(3)]
+    case("WaitProgramTest: never a wait: %s" % name, said == [(0, "")] * 3, str(said))
+missing, broken = os.path.join(TMP, "none.json"), os.path.join(TMP, "broken.json")
+case("WaitProgramTest: with no settings file it passes, as before",
+     [waits(far, settings=missing, agent="unset") for _ in range(3)] == [(0, "")] * 3)
+for name, held in {"no JSON": "{nope", "a list": "[1]", "programs that are no list": '{"programs": 5}'}.items():
+    with open(broken, "w", encoding="utf-8") as handle:
+        handle.write(held)
+    text = reason(waits("sleep 90", settings=broken)[1])
+    case("WaitProgramTest: settings that cannot be read (%s) keep the rest of the guard, and the refusal says so" % name,
+         waits(far, settings=broken) == (0, "") and "limit is 60 s" in text and "broken.json" in text, text)
+with open(broken, "w", encoding="utf-8") as handle:
+    json.dump({"programs": [7, {"until": "--until"}, {"name": "wait-file.py", "until": "--until", "clock": "%Y%m%d%H%M%S"}]}, handle)
+case("WaitProgramTest: an entry with no name hides no other", bool(reason(waits(far, settings=broken)[1])))
+case("WaitProgramTest: a main session waits", waits(far, agent="") == (0, ""))
+case("WaitProgramTest: a background call passes", waits(far, tool_input={"run_in_background": True}) == (0, ""))
+unread = [waits("python wait-file.py --until $LATER --all a.exit", agent="unread") for _ in range(3)]
+case("WaitProgramTest: an end that cannot be read is one of the two waits",
+     unread[:2] == [(0, "")] * 2 and "third wait" in reason(unread[2][1]), str(unread))
+case("WaitProgramTest: a sleep over 60 s beside it is refused as before", "limit is 60 s" in reason(waits("sleep 90; " + near % until(20))[1]))
+with ThreadPoolExecutor(6) as pool:
+    said = list(pool.map(lambda _: waits(near % until(200), agent="wait burst"), range(6)))
+case("WaitProgramTest: of six waits sent in one message two pass", sum(out == "" for _, out in said) == 2, str(said))
+
+# A large context: one wait of 60 s.
+main_file = transcript("big", 40000, 150000)
+said = [waits(near % until(seconds), agent="big", transcript_path=main_file) for seconds in (150, 50, 50)]
+case("WaitProgramTest: over 100k tokens of context 150 s is refused, one wait under 60 s passes and the second is refused",
+     "limit is 60 s" in reason(said[0][1]) and said[1] == (0, "") and "second wait" in reason(said[2][1]), str(said))
+for name, agent, contexts, tail, passes in (
+        ("99k is small", "small", (99000,), 0, True), ("the newest turn counts, not the largest", "compacted", (180000, 40000), 0, True),
+        ("a transcript longer than what is read", "longer", (40000,) * 30 + (150000,), 20000, False),
+        ("a last result longer than what is read leaves the size unknown", "huge", (150000,), 600000, True)):
+    said = waits(near % until(150), agent=agent, transcript_path=transcript(agent, *contexts, tail=tail))
+    case("WaitProgramTest: %s" % name, (said == (0, "")) == passes, str(said))
+given = os.path.join(TMP, "projects", "s1", "subagents", "agent-big.jsonl")
+case("WaitProgramTest: the transcript that the payload names is read",
+     "limit is 60 s" in reason(waits(near % until(150), agent="given", agent_transcript_path=given)[1]))
+case("WaitProgramTest: a sleep keeps its 60 s whatever the context",
+     waits("python go.py; sleep 50", agent="big", transcript_path=main_file) == (0, ""))
+
+# The waits belong to the agent's life, the polls to ten minutes.
+aged = {name: os.path.join(STATE, name + ".waits") for name in ("waiter", "unread")}
+case("WaitProgramTest: the waits of an agent have a file of their own", all(map(os.path.isfile, aged.values())))
+for name, days in (("waiter", 2), ("unread", 9)):
+    then = time.time() - days * 86400
+    os.makedirs(STATE, exist_ok=True)
+    with open(aged[name], "w", encoding="utf-8") as handle:
+        handle.write(("%f\n" % then) * 2)
+    os.utime(aged[name], (then, then))
+run(look, agent="sweeper")
+case("WaitProgramTest: two days later the agent has still had its two waits",
+     "third wait" in reason(waits(near % until(200), agent="waiter")[1]))
+case("WaitProgramTest: the state of an agent that waited nine days ago is gone", not os.path.exists(aged["unread"]))
+
+# PythonSleepTest: the sleeps in Python and node code that the call itself holds.
+PY = "python -I - <<'EOF'\nimport os, time\n%s\nEOF"
+MODULE = "node --input-type=module -e "
+PAUSE = "await new Promise(r => setTimeout(r, %s))"
+SLEEPS = {
+    "python -c": 'python -c "import time; time.sleep(90)"', "python -Ic": "python -Ic 'import time; time.sleep(90)'",
+    "a heredoc": PY % "time.sleep(90)", "a heredoc and an argument": "python - a.exit <<'EOF'\nimport time\ntime.sleep(90)\nEOF",
+    "a bare heredoc": "python3 <<'EOF'\nfrom time import sleep\nsleep(90)\nEOF", "a here-string": "python <<< 'import time; time.sleep(90)'",
+    "several": PY % "time.sleep(40)\nprint(1)\ntime.sleep(40)",
+    "a counted loop": PY % "for k in range(20):\n    if os.path.exists('a.exit'): break\n    time.sleep(10)",
+    "a loop inside a loop": PY % "for a in 'x', 'y':\n    for b in range(2, 12, 2):\n        time.sleep(8)",
+    "a number in a name": PY % "PAUSE = 5 * 60\ntime.sleep(PAUSE)",
+    "a clock in the condition": PY % "t = time.time()\nwhile not os.path.exists('a.exit') and time.time() - t < 1800: time.sleep(3)",
+    "a deadline": PY % "end = time.monotonic() + 150\nwhile time.monotonic() < end:\n    if os.path.exists('a.exit'): break\n    time.sleep(5)",
+    "a deadline that breaks": PY % "t = time.time()\nwhile True:\n    if os.path.exists('a.exit') or time.time() - t > 600: break\n    time.sleep(5)",
+    "a function that is called": PY % "def wait(p):\n    for _ in range(30):\n        time.sleep(5)\nif wait('a.exit') is None: print('no')",
+    "a try and its except": PY % "try:\n    time.sleep(40); print(open('a').read())\nexcept OSError:\n    time.sleep(40)",
+    "asyncio": PY % "import asyncio\nasync def main():\n    await asyncio.sleep(90)\nasyncio.run(main())",
+    "under a long timeout": 'timeout 900 python -c "import time; time.sleep(400)"',
+    "node and an expression": 'node -e "(async () => { %s; console.log(1) })()"' % PAUSE % 90000,
+    "node and a counted loop": "node - <<'EOF'\n(async () => { for (let i = 0; i < 20 && !done(); i++) { look(); %s; } })()\nEOF" % PAUSE % 5000,
+    "node and a loop of one statement": MODULE + "'for (let i = 1; i <= 13; i++) %s;'" % PAUSE % "5e3",
+    "node and a named sleep": MODULE + "'const sleep = (ms) => new Promise((r) => setTimeout(r, ms)); await sleep(45_000); await sleep(45_000);'",
+    "node and a sleep function": MODULE + "'function nap(ms) { return new Promise(r => setTimeout(r, ms)) } await nap(90000)'",
+    "node timers/promises": MODULE + "\"import { setTimeout } from 'timers/promises'; await setTimeout(90000)\"",
+    "node and a clock": MODULE + "'const t = Date.now(); while (Date.now() - t < 120000) { %s }'" % PAUSE % 500,
+    "node and a deadline": MODULE + "'const end = Date.now() + 120000; while (Date.now() < end) { %s }'" % PAUSE % 500}
+for name, command in SLEEPS.items():
+    said = run(command)
+    case("PythonSleepTest: refused: %s" % name, "limit is 60 s" in reason(said[1]), str(said))
+case("PythonSleepTest: refused in PowerShell", "limit is 60 s" in reason(run(SLEEPS["python -c"], "PowerShell")[1]))
+text = reason(run(SLEEPS["a counted loop"])[1])
+case("PythonSleepTest: the rounds of the loop count", "up to 200 s of sleep" in text, text)
+for name, command in {
+        "a short sleep": PY % "time.sleep(20)", "three tries": PY % "for k in range(3):\n    try: print(1); break\n    except OSError: time.sleep(4)",
+        "a script file": "python wait.py 900; node wait.js", "a file that is written": "cat > w.py <<'EOF'\nimport time\ntime.sleep(900)\nEOF",
+        "a text in the code": PY % "s = open('a.py').read()\nprint(s.replace('time.sleep(5)', 'time.sleep(900)'))  # time.sleep(900)",
+        "a number nobody can read": PY % "n = int(open('a').read())\ntime.sleep(n)", "a number that changes": PY % "n = 90\nn /= 9\ntime.sleep(n)",
+        "a loop nobody can read is one round": PY % "for p in open('a'):\n    time.sleep(20)\nwhile not os.path.exists('a'): time.sleep(20)",
+        "a function nobody calls": PY % "def wait():\n    time.sleep(900)\nprint(1)",
+        "one of two branches": PY % "if os.path.exists('a'): time.sleep(40)\nelse: time.sleep(35)",
+        "a module": "python -m http.client <<'EOF'\ntime.sleep(900)\nEOF", "code that is broken": PY % "time.sleep(900) if",
+        "a timeout that ends it": 'timeout 50 python -c "import time; time.sleep(400)"',
+        "a job nobody waits on": 'python -c "import time; time.sleep(400)" & echo started',
+        "a clock around no sleep": PY % "t = time.time()\nwhile time.time() - t < 900: os.stat('a')",
+        "node: a limit on work": MODULE + "'await Promise.race([work(), new Promise((_, no) => setTimeout(no, 90000))])'",
+        "node: a text": "node -e \"console.log('%s') // %s\"" % (PAUSE % 90000, PAUSE % 90000),
+        "node: a loop nobody can read": MODULE + "'for (const p of list) { %s }'" % PAUSE % 5000,
+        "node: a timer that ends the program": "node -e 'setTimeout(() => process.exit(), 90000); go()'"}.items():
+    said = run(command)
+    case("PythonSleepTest: passes: %s" % name, said == (0, ""), str(said))
+bare = [run('python -c "import time; time.sleep(20)"; tail -2 a.log', agent="bare") for _ in range(3)]
+case("PythonSleepTest: code that only sleeps is a poll like a sleep", bare[:2] == [(0, "")] * 2 and "third" in reason(bare[2][1]), str(bare))
+code = [run(PY % "print(sum(range(9)))\nopen('a', 'w').close()\ntime.sleep(20)", agent="code") for _ in range(3)]
+case("PythonSleepTest: code that works between short sleeps is no poll", code == [(0, "")] * 3, str(code))
 
 # The log, and errors that never block.
 with open(LOG, encoding="utf-8") if os.path.isfile(LOG) else open(os.devnull) as handle:

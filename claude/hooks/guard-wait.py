@@ -19,6 +19,9 @@ What is refused, in a call of a subagent that is not sent with run_in_background
   looks (cat, tail, grep, ls, date, a process list), or one that sleeps LONG_PAUSE seconds (30) or more. A shorter
   pause beside a command that does something, and any call that runs adb, is no poll: a tap, a pause and a look are
   steps of work.
+- a wait program that guard-wait.json names (below), when it is asked to wait more than WAIT_LIMIT seconds (240), and the
+  third wait of one agent, however short: WAITS (2) is all it has in its life. An agent whose last turn carried more than
+  BIG_CONTEXT tokens (100k), read from the end of its transcript, has one wait of BIG_WAIT_LIMIT seconds (60).
 The pauses between the tries of real work count in full, as if every try failed: `for i in 1 2 3; do npm ci && break;
 sleep 30; done` holds 90 s and is refused. Retry with pauses that stay under the limit, or detach the loop.
 
@@ -33,11 +36,24 @@ until a `wait` gathers it, and a script file never does, since the call does not
 (detach.ps1, nohup ... &) passes. In PowerShell every program (adb, npm, gradle, ffmpeg, cmd, bash) is read as Bash
 reads it, and a cmdlet that does not only look is work.
 A count that cannot be read (a glob, `$(cat list)`, `while read`) is taken as one round, so a pause between two
-downloads passes. Python and node code that sleeps is not read.
+downloads passes.
+Python and node code that the call itself holds (python -c, node -e, a heredoc) is read for its sleeps: time.sleep and
+asyncio.sleep, and an awaited promise around setTimeout, each with a number that can be read, as often as the loops around
+it go. A loop is read when it holds a count or a clock, else it is one round. A script file is not read.
+
+A program that waits for a file or a clock is a script like any other until guard-wait.json, beside this file, names it
+(GUARD_WAIT_SETTINGS moves the file). With no such file nothing changes. One entry for each program:
+    {"programs": [{"name": "wait-file.py", "until": "--until", "clock": "%Y%m%d%H%M"},
+                  {"name": "*-hold.sh", "seconds": "--seconds"}]}
+`name` is the script's file name, * and ? allowed. `until` is the option that holds the clock at which the wait ends, and
+`clock` its strptime form (%H:%M when it is left out); `seconds` is the option that holds seconds. The wait is the time to
+that clock, and `$(date -d '+4 min' +%Y%m%d%H%M)` is read too. An end that cannot be read counts as one of the two waits.
+A refusal names a settings file that cannot be read.
 
 Settings and log. GUARD_WAIT_OFF=1 turns the hook off for a session started with it. One line per refusal goes to
 guard-wait.log beside this file (GUARD_WAIT_LOG moves it): time, agent, agent type, tool, kind, seconds and the start of
-the command. The polls of each agent are kept in guard-wait-state/ (GUARD_WAIT_STATE_DIR moves it) for a day. Any error
+the command. The polls of each agent are kept in guard-wait-state/ (GUARD_WAIT_STATE_DIR moves it) for a day, and its waits
+on a wait program for a week. Any error
 exits 0 with no output, so the hook never blocks by accident.
 """
 import fnmatch
@@ -51,11 +67,16 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 LIMIT, PHONE_LIMIT = 60, 120
 POLL_WINDOW, POLLS = 600, 2  # the polls an agent may send within the window
+WAIT_LIMIT, WAITS = 240, 2  # a wait program: the seconds of one wait, and the waits an agent has in its life
+BIG_CONTEXT, BIG_WAIT_LIMIT, BIG_WAITS = 100000, 60, 1  # the same two for an agent whose last turn carried more tokens
+TAIL_BYTES = 256 * 1024  # how much of a transcript's end is read for that
+KEEP = {".txt": 86400, ".waits": 7 * 86400}  # how long the polls and the waits of an agent are kept
 LONG_PAUSE = 30  # a call that sleeps this long is a poll whatever else it does
 ENDLESS = float("inf")
 MARKER, MARKER_CEILING = re.compile(r"(?:^|[\\/])wait-marker\.(?:sh|ps1)$", re.I), 270  # the script's own limit
 MAX_STEPS = 20000  # nodes read before the hook gives up and lets the call pass
 
+PYTHON, NODE = re.compile(r"(?:python|pypy)[\d.]*w?|py"), re.compile(r"node(?:js)?|bun|deno")
 KEYWORDS = {"do", "done", "then", "elif", "else", "fi", "esac", "}", ";;"}
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
 PREFIXES = {"nice", "nohup", "env", "command", "exec", "builtin", "sudo", "setsid", "stdbuf", "winpty", "ionice"}
@@ -494,7 +515,8 @@ class Parser:
 class Reader:
     """The seconds a command can wait, with what it learns on the way: variables, functions, jobs, adb and work."""
 
-    def __init__(self):
+    def __init__(self, waits=()):
+        self.waits, self.reached = waits, 0  # the wait programs, and the seconds to the last clock one of them waits for
         self.values, self.functions = {}, {}
         self.jobs = []  # (the seconds, what has no end, its names) of each background job that no `wait` gathered yet
         self.last, self.started = "", 0  # the name of the last job, which is what $! holds, and how many there were
@@ -769,6 +791,11 @@ class Reader:
             return self.marker(arguments[script + 1:])
         if MARKER.search(name):
             return self.marker(arguments)
+        script, given, code = launched(name, arguments, stdin)
+        asked = self.program(script, given)
+        if asked is not None:
+            self.works = True
+            return asked
         if name == "timeout":
             if any(re.fullmatch(r"//?t", part, re.I) for part in arguments):  # Windows' own: a sleep
                 return next((float(part) for part in arguments if re.fullmatch(r"\d+", part)), 0)
@@ -776,10 +803,10 @@ class Reader:
                 arguments = arguments[2 if arguments[0] in ("-k", "-s") else 1:]
             if len(arguments) < 2:
                 return 0
-            kept, self.endless = self.endless, ""
+            kept, self.endless, reached = self.endless, "", self.reached
             wait, limit = self.run(arguments[1], arguments[2:], stdin, writes), self.duration(arguments[0])
             if limit and wait > limit:
-                self.endless, wait = kept, limit
+                self.endless, wait, self.reached = kept, limit, min(self.reached, reached + limit)
             self.endless = self.endless or kept
             return wait
         if name in PREFIXES:
@@ -798,6 +825,13 @@ class Reader:
         if name in DECLARES:
             for word in words:
                 self.assign(word)
+        if PYTHON.fullmatch(name):
+            seconds, bare = python_sleeps(code, self.spend) if "sleep" in code else (0, False)
+            self.works = self.works or not bare
+            return seconds
+        if NODE.fullmatch(name):
+            self.works = True
+            return node_sleeps(code, self.spend) if "setTimeout" in code else 0
         looks = name in LOOKS and not writes and not any(
             part.startswith(WRITES.get(name, "\0")) for part in arguments)
         if name in ("powershell", "pwsh"):
@@ -849,6 +883,50 @@ class Reader:
         if seconds is None:
             return MARKER_CEILING if "$" in arguments[1] else 0
         return max(0, min(seconds, MARKER_CEILING))
+
+    def program(self, script, arguments):
+        """The seconds that a wait program of the settings is asked for, None when the script is none of them. An end
+        that cannot be read counts as one second, so that the call is still a wait."""
+        known = next((entry for entry in self.waits if script and fnmatch.fnmatch(script, entry["name"].lower())), None)
+        if known is None:
+            return None
+        if {"-h", "--help", "--version"}.intersection(arguments):
+            return 0
+        ends = []
+        for part, after in zip(arguments, arguments[1:] + [""]):
+            flag, sign, value = part.partition("=")
+            value = value if sign else after
+            if flag == known.get("until"):
+                ends.append(self.clock(value, known.get("clock") or "%H:%M"))
+            elif flag == known.get("seconds"):
+                ends.append(self.duration(value) or self.number(value))
+        return min([end for end in ends if end is not None], default=1)
+
+    def clock(self, text, form):
+        """The seconds to a clock, 202701311530 or $(date -d '+4 min' +%Y%m%d%H%M), or None when it cannot be read. What
+        an earlier wait of the call for a written clock took is not counted again."""
+        now, moved = time.time(), 0
+        date = re.fullmatch(r"\$\(\s*date\b([^()]*)\)", text.strip())
+        if date:
+            shown = re.search(r"['\"]\+(%[^'\"]+)['\"]|\+(%\S+)", date.group(1))
+            moved = re.search(r"(?:-d|--date)[\s=]*['\"]?\s*(?:now\s*)?\+?\s*(\d+)\s*(s|mi|h|d)|-v\s*\+(\d+)([SMHd])", date.group(1))
+            if not shown or not moved and re.search(r"(?:^|\s)-", date.group(1)):
+                return None
+            moved = int(moved.group(1) or moved.group(3)) * UNITS[(moved.group(2) or moved.group(4))[0].lower()] if moved else 0
+            text = time.strftime(shown.group(1) or shown.group(2), time.localtime(now + moved))
+        try:
+            said = time.strptime(text.strip(), form)
+            moment = time.mktime(said if said.tm_year != 1900 else time.localtime(now)[:3] + said[3:6] + (0, 0, -1))
+        except (ValueError, OverflowError):
+            return None
+        if said.tm_year == 1900 and moment < now - 43200:  # an hour with no date: the next time the clock shows it
+            moment += 86400
+        left = max(0, moment - now)
+        if date:
+            self.reached += left
+            return left
+        further, self.reached = max(0, left - self.reached), max(left, self.reached)
+        return further
 
     @staticmethod
     def duration(text):
@@ -1149,13 +1227,171 @@ PS_LOOKS = re.compile(  # the cmdlets and aliases that change nothing; the rest 
     r"|gps|gsv|gjb|dir|select|where|measure|ft|fl|fw|group|sls|compare|write|chdir|sl|cls|clear|rvpa|h|history")
 
 
+# The code that a call hands to python or node.
+
+def launched(name, arguments, stdin):
+    """(the script, its arguments, the code) that a command starts. The script is "" when python, node or a shell gets a
+    module, or its code in the call itself: python -c, node -e, a heredoc."""
+    if not (PYTHON.fullmatch(name) or NODE.fullmatch(name) or name in SHELLS):
+        return name, arguments, ""
+    inline = r"-[pe]{1,2}|--eval|--print" if NODE.fullmatch(name) else r"-[A-Za-z]*c"
+    i = 0
+    while i < len(arguments) and re.match(r"-.", arguments[i]):
+        if re.fullmatch(inline, arguments[i]):
+            return "", [], "".join(arguments[i + 1:i + 2])
+        if re.fullmatch(r"-[A-Za-z]*m", arguments[i]):
+            return "", [], ""
+        i += 2 if arguments[i] in ("-X", "-W") else 1
+    if i >= len(arguments) or arguments[i] == "-":
+        return "", [], stdin or ""
+    return re.split(r"[\\/]", arguments[i])[-1].lower(), arguments[i + 1:], ""
+
+
+def python_sleeps(code, spend):
+    """(the seconds that a Python text can sleep, whether it does nothing else): each sleep with a number that can be
+    read, as often as the loops around it go. A loop that cannot be read is one round, and a function counts where it is
+    called. Code that is broken sleeps 0 s."""
+    import ast  # only for a call that holds such code
+    import warnings
+    values, functions = {}, {}
+
+    def called(node):
+        return getattr(node.func, "attr", getattr(node.func, "id", "")) if isinstance(node, ast.Call) else ""
+
+    def clock(node):
+        return called(node) in ("time", "monotonic", "perf_counter") and not node.args
+
+    def number(node):
+        """The value of a number, a name for one, or their sum or product; the clock is 0, so a deadline is its distance."""
+        if isinstance(node, ast.Constant):
+            return node.value if type(node.value) in (int, float) else None
+        if isinstance(node, ast.Name):
+            return values.get(node.id)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult)):
+            left, right = number(node.left), number(node.right)
+            if left is None or right is None:
+                return None
+            return left * right if isinstance(node.op, ast.Mult) else left + right * (1 if isinstance(node.op, ast.Add) else -1)
+        return 0 if clock(node) else None
+
+    def rounds(items):
+        if called(items) == "range" and items.args:
+            numbers = [number(part) for part in items.args]
+            return len(range(*numbers)) if all(type(part) is int for part in numbers) else 1
+        return len(items.elts) if isinstance(items, (ast.Tuple, ast.List, ast.Set)) else 1
+
+    def bound(loop):
+        """The seconds after which a comparison with the clock ends a while loop, or None."""
+        tests = [loop.test] + [node.test for node in ast.walk(loop) if isinstance(node, ast.If) and any(
+            isinstance(part, (ast.Break, ast.Return, ast.Raise)) for part in ast.walk(node))]
+        found = [(number(node.left), number(node.comparators[0])) for test in tests for node in ast.walk(test)
+                 if isinstance(node, ast.Compare) and any(clock(part) for part in ast.walk(node))]
+        return min([abs(right - left) for left, right in found if None not in (left, right)], default=None)
+
+    def wait(node):
+        spend()
+        if isinstance(node, list):
+            return sum([wait(part) for part in node])
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            functions[node.name] = node.body
+            return 0
+        if isinstance(node, ast.Lambda):
+            return 0
+        if isinstance(node, (ast.If, ast.IfExp)):
+            return wait(node.test) + max(wait(node.body), wait(node.orelse))
+        if isinstance(node, ast.Try):
+            return wait(node.body) + max([wait(part) for part in node.handlers] or [0]) + wait(node.orelse) + wait(node.finalbody)
+        if isinstance(node, (ast.For, ast.AsyncFor)):
+            return wait(node.iter) + wait(node.body) * rounds(node.iter) + wait(node.orelse)
+        if isinstance(node, ast.While):
+            limit, each = bound(node), wait(node.test) + wait(node.body)
+            return (each if limit is None else limit) * bool(each) + wait(node.orelse)
+        total = sum([wait(part) for part in ast.iter_child_nodes(node)])
+        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
+            values[node.targets[0].id] = number(node.value)
+        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+            values.pop(node.target.id, None)
+        elif called(node) == "sleep" and node.args:
+            total += max(0, number(node.args[0]) or 0)
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in functions:
+            body = functions.pop(node.func.id)  # a function that calls itself is read once
+            total += wait(body)
+            functions[node.func.id] = body
+        return total
+
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            body = ast.parse(code).body
+        return wait(body), all(isinstance(node, (ast.Import, ast.ImportFrom)) or called(getattr(node, "value", node)) in (
+            "sleep", "print") for node in body)
+    except (SyntaxError, ValueError, OverflowError, RecursionError, MemoryError):
+        return 0, False
+
+
+JS_DATA = re.compile(r"//[^\n]*|/\*[\s\S]*?\*/|'(?:[^'\\\n]|\\[\s\S])*'|\"(?:[^\"\\\n]|\\[\s\S])*\"|`(?:[^`\\]|\\[\s\S])*`")
+JS_NUMBER = r"\d[\d_]*(?:\.\d+)?(?:e\d+)?"
+JS_TIMER = (r"new\s+Promise\s*\((?:[^()]|\([^()]*\)){0,200}?\bsetTimeout\s*\((?:[^(),]|\([^()]*\)){0,200},\s*"
+            r"(?P<%s>\w+(?:\.\d+)?)\s*\)")
+JS_NAP = re.compile(r"(?:\b(?:const|let|var)\s+(?P<name>\w+)\s*=\s*(?:async\s*)?\(?\s*(?P<given>\w+)\s*\)?\s*=>"  # sleep = ms =>
+                    r"|\bfunction\s+(?P<name2>\w+)\s*\(\s*(?P<given2>\w+)\s*\))[\s{]*(?:return\s+)?" + JS_TIMER % "time")
+JS_NEXT = re.compile(r"\b(?P<loop>for|while)\s*\(|\bawait\s+(?:%s|(?P<name>\w+)\s*\(\s*(?P<nap>%s)\s*[,)])"
+                     % (JS_TIMER % "timer", JS_NUMBER))
+
+
+def node_sleeps(code, spend):
+    """The seconds that a node text can wait on setTimeout as a promise: await new Promise(r => setTimeout(r, 5000)), or an
+    await of a function that wraps it. A loop counts its rounds when it holds a count or a Date.now(), else one."""
+    text = JS_DATA.sub('""', code)
+    ends, naps = pairs(text), {"setTimeout"}
+    for found in JS_NAP.finditer(text):
+        if found.group("time") == (found.group("given") or found.group("given2")):
+            naps.add(found.group("name") or found.group("name2"))
+    clocks = dict(re.findall(r"(\w+)\s*=\s*Date\.now\(\)\s*\+\s*(%s)" % JS_NUMBER, text))
+
+    def value(number):
+        return float(number.replace("_", "")) if re.fullmatch(JS_NUMBER, number) else 0
+
+    def wait(i, stop):
+        total = 0
+        while True:
+            spend()
+            found = JS_NEXT.search(text, i, stop)
+            if not found:
+                return total
+            i = found.end()
+            if not found.group("loop"):
+                if found.group("timer") or found.group("name") in naps:
+                    total += value(found.group("timer") or found.group("nap")) / 1000
+                continue
+            last = ends.get(i - 1, stop)
+            start = re.compile(r"\s*").match(text, last + 1).end()
+            end = ends.get(start, stop) if text.startswith("{", start) else text.find(";", start, stop)
+            end = stop if end < 0 else end
+            head, each = text[i:last], wait(start, end)
+            counted = re.search(r"(\w+)\s*=\s*(\d+)\s*;\s*\1\s*(<=?)\s*(\d+)\b", head)
+            clock = re.search(r"Date\.now\(\)\s*(?:-\s*\w+\s*)?<=?\s*(\w+)", head)
+            limit = value(clocks.get(clock.group(1), clock.group(1))) / 1000 if clock else 0
+            if limit:
+                each = limit * bool(each)
+            elif counted:
+                step = re.search(r"\+=\s*([1-9]\d*)", head)
+                way = int(counted.group(4)) - int(counted.group(2)) + (counted.group(3) == "<=")
+                each *= max(0, math.ceil(way / (int(step.group(1)) if step else 1)))
+            total, i = total + each, max(i, end)
+
+    return wait(0, len(text))
+
+
+def read(command, tool, waits=()):
+    """(what a command holds, the seconds it can wait); the wait programs count only when they are given."""
+    reader = Reader(waits)
+    return reader, reader.script(command) if tool == "PowerShell" else reader.posix(command)
+
+
 def judge(command, tool):
     """(what is refused, the seconds, whether it is a poll) of one command; what is refused is "" when nothing is."""
-    reader = Reader()
-    if tool == "PowerShell":
-        seconds = reader.script(command)
-    else:
-        seconds = reader.posix(command)
+    reader, seconds = read(command, tool)
     limit = PHONE_LIMIT if reader.phone else LIMIT
     if seconds == ENDLESS:
         return reader.endless or "a sleep with no end", seconds, False
@@ -1164,14 +1400,78 @@ def judge(command, tool):
     return "", seconds, seconds > 0 and not reader.phone and (not reader.works or seconds >= LONG_PAUSE)
 
 
-# The polls of one agent, the refusal and the log.
+# The wait programs of the settings, and how large the agent is.
 
-def third_poll(agent):
-    """True when this agent has sent its polls for the window; otherwise this one is written down. The file is read
-    and written under a lock, since an agent sends several calls in one message."""
+def settings():
+    """The wait programs that guard-wait.json names, and its path when it, or an entry of it, cannot be read."""
+    path = os.environ.get("GUARD_WAIT_SETTINGS") or os.path.join(HERE, "guard-wait.json")
+    try:
+        with open(path, encoding="utf-8-sig") as handle:
+            listed = json.load(handle)["programs"]
+        known = [entry for entry in listed if isinstance(entry, dict) and entry.get("name")
+                 and all(isinstance(entry.get(key, ""), str) for key in ("name", "until", "clock", "seconds"))]
+        return known, "" if len(known) == len(listed) else path
+    except FileNotFoundError:
+        return [], ""
+    except (OSError, ValueError, KeyError, TypeError):
+        return [], path
+
+
+def named(waits, command):
+    """The wait programs whose name, or the longest plain part of its pattern, stands in the command."""
+    command = command.lower()
+    return [entry for entry in waits if max(re.split(r"[*?]|\[[^\]]*\]", entry["name"].lower()), key=len) in command]
+
+
+def context(data):
+    """The tokens that the agent's last turn carried, from the end of its transcript; 0 when that is not known."""
+    main = str(data.get("transcript_path") or "")
+    path = data.get("agent_transcript_path") or (main if "/subagents/" in main.replace("\\", "/") else os.path.join(
+        os.path.dirname(main), str(data.get("session_id")), "subagents", "agent-%s.jsonl" % data.get("agent_id")))
+    try:
+        with open(path, "rb") as handle:
+            size = handle.seek(0, 2)
+            handle.seek(max(0, size - TAIL_BYTES))
+            lines = handle.read().split(b"\n")
+    except OSError:
+        return 0
+    for line in reversed(lines[size > TAIL_BYTES:]):  # the first line of a part is cut
+        if b'"usage"' in line and b'"assistant"' in line:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            message = row.get("message") if isinstance(row, dict) and row.get("type") == "assistant" else None
+            usage = message.get("usage") if isinstance(message, dict) else None
+            if isinstance(usage, dict):
+                return sum(usage.get(key) or 0 for key in (
+                    "input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+    return 0
+
+
+def program_wait(data, agent, seconds, waits):
+    """(why a call that runs a wait program is refused, "" when it may wait; the seconds, 0 when it waits for none)."""
+    reader, asked = read(data["tool_input"]["command"], data["tool_name"], waits)
+    if asked <= seconds:
+        return "", 0
+    limit, most = (BIG_WAIT_LIMIT, BIG_WAITS) if context(data) > BIG_CONTEXT else (WAIT_LIMIT, WAITS)
+    if asked == ENDLESS:
+        return reader.endless, asked
+    if asked > limit:
+        return "up to %d s of waiting, and the limit is %d s" % (math.ceil(asked), limit), asked
+    if spent(agent, ".waits", most, ENDLESS):
+        return "the %s wait of this agent" % ("second" if most == 1 else "third"), asked
+    return "", asked
+
+
+# The polls and the waits of one agent, the refusal and the log.
+
+def spent(agent, kind, most, window):
+    """True when this agent has sent its calls of this kind for the window; otherwise this one is written down. The file
+    is read and written under a lock, since an agent sends several calls in one message."""
     folder = os.environ.get("GUARD_WAIT_STATE_DIR") or os.path.join(HERE, "guard-wait-state")
     os.makedirs(folder, exist_ok=True)
-    path = os.path.join(folder, re.sub(r"[^\w-]", "_", agent)[-80:] + ".txt")
+    path = os.path.join(folder, re.sub(r"[^\w-]", "_", agent)[-80:] + kind)
     lock, now = path + ".lock", time.time()
     for _ in range(100):
         try:
@@ -1187,14 +1487,14 @@ def third_poll(agent):
         times = []
         if os.path.isfile(path):
             with open(path, encoding="utf-8") as handle:
-                times = [float(line) for line in handle if now - float(line) < POLL_WINDOW]
-        if len(times) >= POLLS:
+                times = [float(line) for line in handle if now - float(line) < window]
+        if len(times) >= most:
             return True
         with open(path, "w", encoding="utf-8") as handle:
             handle.writelines("%f\n" % moment for moment in times + [now])
         for name in os.listdir(folder):
             old = os.path.join(folder, name)
-            if now - os.path.getmtime(old) > 86400:
+            if now - os.path.getmtime(old) > KEEP.get(os.path.splitext(name)[1], 86400):
                 os.remove(old)
         return False
     finally:
@@ -1211,8 +1511,14 @@ def detached():
     return "nohup sh -c '<command>; echo $? > <exit file>' > <log> 2>&1 < /dev/null &"
 
 
-def refusal(what, kind):
-    return (
+def refusal(what, kind, unread=""):
+    if kind == "program":
+        return (
+            "Refused: a subagent does not wait for work that ends more than a few minutes later, and this call holds %s. "
+            "Nothing in it ran: send its other commands without the wait. Write your state (what is done, what comes next) "
+            "with the exit file's full path and the hour it should be there, then end your turn now: the main session waits "
+            "for that file and you are resumed. Do not send the wait again in another form." % what)
+    return ("" if not unread else "(%s cannot be read in full, so a wait program can pass unseen.) " % unread) + (
         "Refused: a subagent does not wait, and this call holds %s. Nothing in it ran: send its other commands without "
         "the wait. %sStart the job detached if it does not run yet: %s. Then write your state (what is done, what comes "
         "next, the exit file) to your state file and end your turn now: give the exit file's full path and the time it "
@@ -1243,12 +1549,18 @@ def main():
     if not isinstance(call, dict) or call.get("run_in_background") or not isinstance(call.get("command"), str):
         return
     command = call["command"]
-    if not re.search(r"sleep|wait|tail|timeout|\bread\b", command, re.I):
+    waits, unread = settings()
+    waits = named(waits, command)
+    if not waits and not re.search(r"sleep|wait|tail|timeout|\bread\b", command, re.I):
         return
     what, seconds, poll = judge(command, data["tool_name"])
     kind = "wait"
     agent = str(data.get("agent_id") or os.path.basename(transcript))
-    if not what and poll and third_poll(agent):
+    asked = 0
+    if not what and waits:
+        what, asked = program_wait(data, agent, seconds, waits)
+        kind, seconds = ("program", asked) if asked else (kind, seconds)
+    if not what and poll and not asked and spent(agent, ".txt", POLLS, POLL_WINDOW):
         what, kind = "the third poll of this agent within ten minutes", "poll"
     if not what:
         return
@@ -1257,7 +1569,8 @@ def main():
     except OSError:
         pass
     sys.stdout.write(json.dumps({"hookSpecificOutput": {
-        "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": refusal(what, kind)}}))
+        "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": refusal(
+            what, kind, unread)}}))
 
 
 if __name__ == "__main__":

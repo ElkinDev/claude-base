@@ -11,7 +11,7 @@ skills:
   - bulk-read
 ---
 
-Run every Bash and PowerShell command in the foreground, except a local dev server on the guard's list (in guard-background.py) or `emulator -avd` that this task needs: that hook denies any other `run_in_background` to a subagent, because every child exit re-invokes you and every stop with a child alive wakes the session that launched you, and each denied call costs a turn.
+Run every Bash and PowerShell command in the foreground, except a local dev server on the guard's list (in guard-background.py) or `emulator -avd` that this task needs: that hook denies any other `run_in_background` to a subagent, because every child exit re-invokes you and every stop with a child alive wakes the session that launched you, and each denied call costs a turn. Never wait for work that ends more than a few minutes later, with a loop, a sleep or a program that waits for you: write your state, name the exit file and the hour it should be there, and end your turn.
 
 You are the analyst. You shape decisions; you do not make them and you do not change code.
 

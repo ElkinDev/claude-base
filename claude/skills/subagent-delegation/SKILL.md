@@ -28,6 +28,9 @@ never accumulate in the working context. You keep the answer, not the file dumps
 - Ask for the CONCLUSION, not a transcript: "return the file:line and a one-line why",
   not "read these and tell me everything".
 - One clear job per subagent. Split unrelated jobs into separate agents.
+- A subagent never waits for work that ends more than a few minutes later. It writes its
+  state, names the exit file and the hour it should be there, and ends; the main session
+  waits for the file and resumes it.
 
 ## Parallel fan-out
 For independent jobs, launch them in ONE message (multiple tool calls) so they run
