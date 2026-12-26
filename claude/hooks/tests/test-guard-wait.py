@@ -824,6 +824,7 @@ case("WaitProgramTest: the state of an agent that waited nine days ago is gone",
 
 # PythonSleepTest: the sleeps in Python code that the call itself holds. Only its plain form is read, and node code never.
 PY = "python -I - <<'EOF'\nimport os, time\n%s\nEOF"
+CLOCK = PY % "t = time.time()\nwhile %s: %s"  # the test, and the body
 MODULE = "node --input-type=module -e "
 PAUSE = "await new Promise(r => setTimeout(r, %s))"
 SLEEPS = {  # the seconds, and the call
@@ -836,6 +837,13 @@ SLEEPS = {  # the seconds, and the call
     "a counted loop around work": (100, PY % "for _ in range(5):\n    if os.system('make') == 0: break\n    time.sleep(20)"),
     "two sleeps in a round": (100, PY % "for _ in range(5):\n    time.sleep(10); print(1)\n    time.sleep(10)"),
     "a sleep and a loop": (70, PY % "time.sleep(20)\nfor _ in range(5): time.sleep(10)"),
+    "a clock": (150, CLOCK % ("time.time() - t < 150", "time.sleep(5)")), "a clock just over the limit": (61, CLOCK % ("time.time() - t < 60.5", "time.sleep(5)")),
+    "a clock and a file": (150, CLOCK % ("time.time() - t < 150 and not os.path.exists('a')", "time.sleep(5)")),
+    "a file, a clock and the text of a log": (140, CLOCK % ("not os.path.exists('a') and time.time() - t < 140 and 'end' not in open('b').read()", "time.sleep(5)")),
+    "a clock up to its number": (90, CLOCK % ("time.time() - t <= 90", "time.sleep(5)")),
+    "a clock that only goes up": (75, PY % "start = time.monotonic()\nwhile time.monotonic() - start < 75: time.sleep(5)"),
+    "a clock, a break, a print and two sleeps": (120, CLOCK % ("time.time() - t < 120", "\n    if os.path.exists('a'): break\n    time.sleep(5); print('.', flush=True)\n    time.sleep(5)")),
+    "a sleep and a clock": (70, PY % "time.sleep(20)\nt = time.time()\nwhile time.time() - t < 50 and not os.path.exists('a'): time.sleep(5)"),
     "under a long timeout": (400, 'timeout 900 python -c "import time; time.sleep(400)"'),
     "code that the call pipes into python": (90, "cat <<'E' | python -\nimport time\ntime.sleep(90)\nE"),
     "echo into python": (90, "echo 'import time; time.sleep(90)' | python3"),
@@ -883,6 +891,8 @@ for name, command in {
         "a file and a count nobody can read": PY % "n = int(open('n').read()); i = 0\nwhile i < n and not os.path.exists('a'): time.sleep(20); i += 1",
         "the age of a file": PY % "while time.time() - os.path.getmtime('a') < 40: time.sleep(5)",
         "a file and a near deadline": PY % "t = time.time()\nwhile not os.path.exists('a') and time.time() - t < 30: time.sleep(5)",
+        "a clock at the limit": CLOCK % ("time.time() - t < 60 and not os.path.exists('a')", "time.sleep(5)"),
+        "a timeout around a clock": "timeout 50 " + CLOCK % ("time.time() - t < 150", "time.sleep(5)"),
         "a timeout around a loop with no end": "timeout 50 " + PY % "while not os.path.exists('a'): time.sleep(5)",
         "a counter of few rounds before a far deadline": PY % "end = time.time() + 900; i = 0\nwhile i < 5 and time.time() < end: time.sleep(10); i += 1",
         "a loop that ends the program": PY % "import sys\nwhile True:\n    if stopped: sys.exit(0)\n    time.sleep(20)",
@@ -981,7 +991,31 @@ for name, command in {
         "a function": PY % "def wait(): time.sleep(90)\nwait()", "a try": PY % "try: time.sleep(90)\nexcept OSError: pass",
         "a name for the number": PY % "PAUSE = 90\ntime.sleep(PAUSE)", "a loop inside a loop": PY % "for a in range(9):\n    for b in range(9): time.sleep(9)",
         "a list": PY % "for a in 'x', 'y': time.sleep(40)", "a counter": PY % "i = 0\nwhile i < 60: time.sleep(10); i += 1",
-        "a clock": PY % "t = time.time()\nwhile time.time() - t < 150 and not os.path.exists('a'): time.sleep(5)",
+        "a clock or a file": CLOCK % ("time.time() - t < 150 or not os.path.exists('a')", "time.sleep(5)"),
+        "a clock and one of two files": CLOCK % ("time.time() - t < 150 and (not os.path.exists('a') or not os.path.exists('b'))", "time.sleep(5)"),
+        "a clock and a name": CLOCK % ("time.time() - t < 150 and busy and not os.path.exists('a')", "time.sleep(5)"),
+        "a clock up to a name": CLOCK % ("time.time() - t < LIMIT and not os.path.exists('a')", "time.sleep(5)"),
+        "a clock up to a sum": CLOCK % ("time.time() - t < 60 + 90 and not os.path.exists('a')", "time.sleep(5)"),
+        "a clock up to a product": CLOCK % ("time.time() - t < 5 * 60", "time.sleep(5)"), "a clock against an end": CLOCK % ("time.time() < t + 150", "time.sleep(5)"),
+        "a clock from a number": CLOCK % ("time.time() - 1700000000 < 1900000000", "time.sleep(5)"),
+        "a clock that waits for more than its number": CLOCK % ("time.time() - t > 150", "time.sleep(5)"),
+        "two clocks": CLOCK % ("time.time() - t < 150 and time.time() - u < 20", "time.sleep(5)"),
+        "two clocks of two kinds": CLOCK % ("time.time() - t < 150 and time.monotonic() - u < 20", "time.sleep(5)"),
+        "a clock and one more in the body": CLOCK % ("time.time() - t < 150", "\n    if time.time() - u > 20: break\n    time.sleep(5)"),
+        "a clock and a break after a count": CLOCK % ("time.time() - t < 150", "\n    n += 1\n    if n > 3: break\n    time.sleep(5)"),
+        "a clock and a break on a name": CLOCK % ("time.time() - t < 150", "\n    if tries > 3: break\n    time.sleep(5)"),
+        "a clock with work added": CLOCK % ("spent + time.time() - t < 150", "time.sleep(5)"), "a clock between two numbers": CLOCK % ("time.time() - t < 150 < limit", "time.sleep(5)"),
+        "a clock that starts again": CLOCK % ("time.time() - t < 150", "t = time.time(); time.sleep(5)"),
+        "a clock and a name set in the test": CLOCK % ("time.time() - t < 150 and (n := len(os.listdir('.'))) < 3", "time.sleep(5)"),
+        "a clock and a request": CLOCK % ("time.time() - t < 150", "urllib.request.urlopen('http://localhost:8000'); time.sleep(5)"),
+        "a clock and a request in the test": CLOCK % ("time.time() - t < 150 and not answers(os.path.exists('a'))", "time.sleep(5)"),
+        "a clock and a program": CLOCK % ("time.time() - t < 150 and not os.path.exists('a')", "subprocess.run(['make']); time.sleep(5)"),
+        "a clock and a file that is written": CLOCK % ("time.time() - t < 150", "open('a', 'w').write('1'); time.sleep(5)"),
+        "a clock and work when it ends": CLOCK % ("time.time() - t < 150", "time.sleep(5)\nelse: os.system('make')"),
+        "a clock in a function": PY % "def wait(t):\n    while time.time() - t < 150: time.sleep(5)\nwait(time.time())",
+        "a clock that a test replaces": PY % "time.monotonic = lambda: next(ticks)\nt = 0\nwhile time.monotonic() - t < 150: time.sleep(5)",
+        "a clock that a test patches": PY % "from unittest.mock import patch\npatch('time.time', side_effect=range(9)).start()\nt = 0\nwhile time.time() - t < 150: time.sleep(5)",
+        "a rising clock that a test patches": PY % "from unittest.mock import patch\npatch('time.monotonic', side_effect=range(9)).start()\nt = 0\nwhile time.monotonic() - t < 150: time.sleep(5)",
         "a loop with no end that works": PY % "while not os.path.exists('a'): os.system('make'); time.sleep(5)",
         "asyncio": PY % "import asyncio\nasyncio.run(asyncio.sleep(90))", "node": MODULE + "'%s'" % PAUSE % 90000}.items():
     said = run(command)

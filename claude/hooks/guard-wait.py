@@ -40,10 +40,12 @@ downloads passes.
 Python code that the call itself holds (python -c, a heredoc, a text piped in) is read in its plain form only, statements of
 the module itself with the numbers written out: time.sleep(20), added up; that sleep straight in the body of a
 `for ... in range(9)`, rounds times seconds, whether a break may end it sooner or not; and one straight in the body of a
-`while` that only sleeps, prints and looks for a file, with no clock and no counter, which has no end. Any other sleep
-counts 0: in a function, a class, a try, an if, async code, a generator, a thread, a loop inside a loop, beside a
-`continue`, a name for the number, a while with a clock or a counter; and so does every sleep of code that sets an alarm or
-a timer, calls os._exit or puts another sleep in place. Code that names adb, but for its comments, has the PHONE_LIMIT.
+`while` that only sleeps, prints and looks for a file, with no clock and no counter, which has no end. The same `while` with
+the test `time.time() - t < 150` (or <=, or time.monotonic()), alone or joined to looks by `and`, counts that number once.
+Any other sleep counts 0: in a function, a class, a try, an if, async code, a generator, a thread, a loop inside a loop,
+beside a `continue`, a name for the number, a while with a counter, two clocks, an `or` beside its clock or any other clock;
+and so does every sleep of code that sets an alarm or a timer, calls os._exit or puts another sleep or clock in place. Code
+that names adb, but for its comments, has the PHONE_LIMIT.
 Node code and script files are not read.
 
 A program that waits for a file or a clock is a script like any other until guard-wait.json, beside this file, names it
@@ -60,8 +62,7 @@ A refusal names a settings file that cannot be read.
 Settings and log. GUARD_WAIT_OFF=1 turns the hook off for a session started with it. One line per refusal goes to
 guard-wait.log beside this file (GUARD_WAIT_LOG moves it): time, agent, agent type, tool, kind, seconds and the start of
 the command. The polls of each agent are kept in guard-wait-state/ (GUARD_WAIT_STATE_DIR moves it) for a day, and its waits
-on a wait program for a week. Any error
-exits 0 with no output, so the hook never blocks by accident.
+on a wait program for a week. Any error exits 0 with no output, so the hook never blocks by accident.
 """
 import os
 import sys
@@ -1324,13 +1325,14 @@ def launched(name, arguments, stdin):
 
 PY_LOOKS = {"exists", "isfile", "is_file", "isdir", "is_dir", "getsize", "getmtime", "stat", "glob", "listdir", "iterdir", "open", "read_text"}
 PY_QUIET = PY_LOOKS | {"sleep", "print", "flush", "len", "any", "all", "join", "Path", "read", "strip", "split", "splitlines"}
-PY_CUT = re.compile(  # something may end the code sooner, or a test puts another sleep in place
-    r"\b(?:alarm|setitimer|Timer|_exit)\b|\b(?:sleep|time)\s*=[^=]|\bsleep['\"]")
+PY_CUT = re.compile(  # something may end the code sooner, or a test puts another sleep or clock in place
+    r"\b(?:alarm|setitimer|Timer|_exit)\b|\b(?:sleep|time|monotonic)\s*=[^=]|\b(?:sleep|time\.time|monotonic)['\"]")
+PY_CLOCK = re.compile(r"time\.(?:time|monotonic)\(\) - [^\W\d]\w* <=? \d+(?:\.\d+)?")
 
 
 def python_sleeps(code):
     """(the seconds that a Python text is sure to sleep, whether it runs adb). Only statements of the module itself are read:
-    time.sleep(<a number>), that sleep in the body of a `for ... in range(<a number>)`, and a while with no end."""
+    time.sleep(<a number>), that sleep in the body of a `for ... in range(<a number>)`, and a while with no end or up to a clock."""
     import ast  # only for a call that holds such code
     import warnings
     warnings.simplefilter("ignore")
@@ -1347,12 +1349,21 @@ def python_sleeps(code):
     def called(node):
         return {getattr(part.func, "attr", getattr(part.func, "id", "")) for part in ast.walk(node) if isinstance(part, ast.Call)}
 
-    def endless(loop):
-        """Whether a while only sleeps, prints and looks for a file: nothing in it is a clock, counts or sets a name."""
-        parts = list(ast.walk(loop))
-        tests = [part.test for part in parts if isinstance(part, ast.If)] + [loop.test] * (getattr(loop.test, "value", None) not in (True, 1))
-        return called(loop) <= PY_QUIET and all([called(test) & PY_LOOKS for test in tests]) and not any(
-            isinstance(part, (ast.stmt, ast.NamedExpr)) and not isinstance(part, (ast.Expr, ast.If, ast.Pass, ast.Break)) for part in parts[1:])
+    def lasts(loop):
+        """The seconds of a while that only sleeps, prints and looks for a file: the number of the clock in its test, else no end.
+        0 when anything in it works, counts, sets a name or is one more clock."""
+        tests = getattr(loop.test, "values", [loop.test])  # what `and` joins
+        clock = [test for test in tests if PY_CLOCK.fullmatch(ast.unparse(test))][:1]
+        if clock and not any(isinstance(part, ast.Or) for part in ast.walk(loop.test)):
+            tests = [test for test in tests if test is not clock[0]]
+        else:
+            tests = [loop.test] * (getattr(loop.test, "value", None) not in (True, 1))
+        whole = tests + loop.body + loop.orelse
+        parts = [part for top in whole for part in ast.walk(top)]
+        tests += [part.test for part in parts if isinstance(part, ast.If)]
+        quiet = all([called(top) <= PY_QUIET for top in whole]) and all([called(test) & PY_LOOKS for test in tests]) and not any(
+            isinstance(part, (ast.stmt, ast.NamedExpr)) and not isinstance(part, (ast.Expr, ast.If, ast.Pass, ast.Break)) for part in parts)
+        return (clock[0].comparators[0].value if clock else ENDLESS) if quiet else 0
 
     try:
         tree = ast.parse(code)
@@ -1361,7 +1372,7 @@ def python_sleeps(code):
         for loop in body:
             each = naps(loop.body) if isinstance(loop, (ast.For, ast.While)) else 0
             if each and isinstance(loop, ast.While):
-                seconds += ENDLESS if endless(loop) else 0
+                seconds += lasts(loop)
             elif each and not any(isinstance(part, ast.Continue) for part in ast.walk(loop)):  # it may skip the sleep
                 seconds += each * number(loop.iter, "range")
         return seconds, bool(ADB.search(code) and ADB.search(ast.unparse(tree)))  # without its comments
