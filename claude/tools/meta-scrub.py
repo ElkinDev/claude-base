@@ -57,6 +57,10 @@ Office document leaves with its core properties cleared. It covers every kind th
         writes one unless it took -x265-params info=0): such a file is refused and left as it is.
         A cleared MP4, MOV, M4A or M4V has its index (moov) in front of the media, wherever it was, so
         a phone or a browser starts it before the whole file arrives; the move changes no packet.
+        The language of each track stays. A file cut short (its media ends before its index, its media box
+        or its Matroska segment says) is refused and left as it is, since a stream copy would make a shorter
+        file that looks whole. Not seen: a fragmented file cut exactly between two fragments, and a WebM or
+        MKV of unknown length, as a live recorder writes it.
   .ttf .otf .woff .woff2  in each version record (name ID 5, every platform), what follows "Version" and its
         number (a build tool's name, such as ";gftools[0.9.28]"), cut; the tables a font tool leaves (FFTM,
         PfEd, TTFA, DSIG, Debg, the VTT sources TSI0 to TSIB, a meta table with tags beyond dlng and slng) and a
@@ -95,7 +99,7 @@ temporary file in its own folder, checked again before a rename, so a run that s
 clear that would leave a name behind, leaves the original. Exit codes: 0 every file read is clean
 (--check) or cleared; 1 --check found a name; 2 a file was not read, refused or failed, which wins
 over 1; 3 --font-proof refused the copy. Under --check every line goes to stdout; a clear names its
-failures on stderr.
+failures on stderr. A letter the output's code page does not hold is written as its escape (\\u65e5).
 """
 import json
 import os
@@ -155,6 +159,8 @@ PDF_OBJECT_KEYS = ("/Metadata", "/PieceInfo")
 # tags an ffmpeg stream copy keeps that name nothing: the file brand and the generic handler names
 VIDEO_PLAIN_FORMAT_TAGS = {"major_brand", "minor_version", "compatible_brands"}
 VIDEO_PLAIN_HANDLERS = {"", "VideoHandler", "SoundHandler"}
+# what a clear keeps of a language tag: a code (eng, en-US, zh-Hant-TW), since Matroska takes any text there
+LANGUAGE = re.compile(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*")
 # names written inside the streams or in boxes a stream copy drops, matched whole so a frame's random
 # bytes do not read as one: a versioned ffmpeg name, the x264 and x265 notes, a C2PA manifest box
 VIDEO_NOTES = {"x264": re.compile(rb"x264 - core"), "x265": re.compile(rb"x265 \(build"),
@@ -2059,8 +2065,10 @@ def video_notes(path):
 
 
 def video_check(path):
-    probe = video_probe(path)
     matroska = os.path.splitext(path)[1].lower() in (".webm", ".mkv")
+    if (segment_cut if matroska else movie_cut)(path):
+        raise Refused("cut short: its media ends before the file says it does; get the whole file again")
+    probe = video_probe(path)
     # an empty tag names nothing, and a bare "Lavf" is the muxing app Matroska must write, which ffmpeg
     # leaves without its version under bitexact; a versioned one is still named, here and by the notes
     found = ["format " + k for k, v in (probe.get("format", {}).get("tags") or {}).items()
@@ -2075,23 +2083,115 @@ def video_check(path):
     return found + ["note " + n for n in video_notes(path) if not any(n in f for f in found)]
 
 
+def movie_boxes(f, at, end):
+    """(type, start of its body, its end) of each MP4 or MOV box from at to end, headers read only. The end of the
+    last can lie past end; a header that does not fit or a size no box has ends the walk."""
+    while at + 8 <= end:
+        f.seek(at)
+        head = f.read(16)
+        size, body = int.from_bytes(head[:4], "big"), at + 8
+        if size == 0:  # a box that runs to the end of the file
+            size = end - at
+        elif size == 1:
+            size, body = int.from_bytes(head[8:], "big"), at + 16
+        if size < body - at:
+            return
+        yield head[4:8], body, at + size
+        at += size
+
+
 def index_last(path):
-    """True when the index (moov) of an MP4 or MOV stands after its media (mdat), never for another kind. Only the
-    top-level box headers are read, and one that does not fit ends the walk: this is a note, no reason to refuse."""
-    at, end, media = 0, os.path.getsize(path), False
+    """True when the index (moov) of an MP4 or MOV stands after its media (mdat), never for another kind. A box that
+    does not fit ends the walk: this is a note, no reason to refuse."""
+    media = False
+    with open(path, "rb") as f:
+        for box, _, _ in movie_boxes(f, 0, os.path.getsize(path)):
+            if box == b"moov":
+                return media
+            media = media or box == b"mdat"
+    return False
+
+
+def track_tables(f, at, end):
+    """The bodies of the tables that say where the media of a track lies, by type, without version and flags."""
+    found = {}
+    for box, body, stop in movie_boxes(f, at, end):
+        if box in (b"mdia", b"minf", b"dinf", b"stbl"):
+            found.update(track_tables(f, body, min(stop, end)))
+        elif box in (b"dref", b"stsc", b"stsz", b"stco", b"co64"):
+            f.seek(body + 4)
+            found[box] = f.read(max(0, min(stop, end) - body - 4))
+    return found
+
+
+def numbers(table, skip, width=4, row=1):
+    """The big-endian numbers a table holds after its first skip bytes, the last four of which count its rows."""
+    count = min(int.from_bytes(table[skip - 4:skip], "big") * row, max(0, len(table) - skip) // width)
+    return struct.unpack(">%d%s" % (count, "Q" if width == 8 else "I"), table[skip:skip + count * width])
+
+
+def track_end(tables):
+    """Where the last chunk of a track ends in this file, or 0 for a track with none here: it is empty, its media
+    is in fragments, or it is kept in another file (a QuickTime reference). When the samples share one size only
+    their first byte counts, since old QuickTime sound writes a size there that is not in bytes."""
+    links = tables.get(b"dref", b"")
+    at = 4
+    while at + 12 <= len(links):
+        if not links[at + 11] & 1:
+            return 0
+        at += max(12, int.from_bytes(links[at:at + 4], "big"))
+    chunks = numbers(tables.get(b"co64", b""), 4, 8) or numbers(tables.get(b"stco", b""), 4)
+    if not chunks:
+        return 0
+    last = max(range(len(chunks)), key=chunks.__getitem__)
+    sizes = tables.get(b"stsz", b"")
+    if any(sizes[:4]) or not sizes:
+        return chunks[last] + 1
+    # a run of chunks: its first one, counted from 1, the samples in each, and a number of no use here
+    runs, first, count = numbers(tables.get(b"stsc", b""), 4, row=3), 0, 0
+    starts = [start - 1 for start in runs[0::3]]
+    for start, stop, samples in zip(starts, starts[1:] + [len(chunks)], runs[1::3]):
+        first += (min(stop, last) - start) * samples
+        if last < stop:
+            count = samples
+            break
+    return chunks[last] + sum(numbers(sizes, 8)[first:first + count])
+
+
+def movie_cut(path):
+    """True for an MP4 or MOV whose media or index ends before its boxes or its index say. Bytes after the media
+    that are no box say nothing, and a file with no index at all is left to ffprobe, which cannot open it."""
+    end, fragment = os.path.getsize(path), False
+    with open(path, "rb") as f:
+        for box, body, stop in movie_boxes(f, 0, end):
+            if box in (b"moov", b"mdat") and stop > end:
+                return True
+            if box == b"moov":
+                for part, start, close in movie_boxes(f, body, stop):
+                    if part == b"trak" and track_end(track_tables(f, start, min(close, stop))) > end:
+                        return True
+            # each fragment is its own index (moof) and then its media, so a file never ends on a moof
+            fragment = box == b"moof" or (fragment and box != b"mdat")
+    return fragment
+
+
+def segment_cut(path):
+    """True for a WebM or MKV whose segment, which holds all its media, says it ends past the end of the file."""
+    at, end = 0, os.path.getsize(path)
     with open(path, "rb") as f:
         while at < end:
             f.seek(at)
             head = f.read(16)
-            size, box = int.from_bytes(head[:4], "big"), head[4:8]
-            if box == b"moov":
-                return media
-            if size == 1:
-                size = int.from_bytes(head[8:], "big")
-            if size < 8:  # 0 is a box that runs to the end of the file
+            name = 9 - head[0].bit_length()  # the zero bits in front of the first 1 say how long each field is
+            size = 9 - head[name].bit_length() if name < len(head) else 9
+            if name > 4 or size > 8 or len(head) < name + size:
                 return False
-            media = media or box == b"mdat"
-            at += size
+            length = int.from_bytes(head[name:name + size], "big") & ((1 << 7 * size) - 1)
+            if length == (1 << 7 * size) - 1:  # all ones: a length the writer never knew
+                return False
+            at += name + size + length
+            if head[:name] == b"\x18\x53\x80\x67" and at > end:
+                return True
     return False
 
 
@@ -2104,6 +2204,9 @@ def video_scrub(path, tmp):
                "-flags:a", "+bitexact", "-movflags", "+faststart"]
     for stream in probe.get("streams", []):
         index = stream.get("index")
+        language = (stream.get("tags") or {}).get("language", "")
+        if LANGUAGE.fullmatch(language):  # it names no one, and a player picks the track by it
+            command += ["-metadata:s:%d" % index, "language=" + language]
         if stream.get("codec_name") == "h264":
             # NAL type 6 is SEI on H.264 only; x264 writes its name and settings there
             command += ["-bsf:%d" % index, "filter_units=remove_types=6"]
@@ -2184,6 +2287,10 @@ def scrub(path):
 
 
 def main(argv):
+    # a name or a key in letters the output's code page lacks is written escaped, as stderr always does: an error
+    # there would end the run on that file and pass over the ones after it
+    if hasattr(sys.stdout, "reconfigure"):  # a caller in the same process can have put its own stream there
+        sys.stdout.reconfigure(errors="backslashreplace")
     if argv[:1] == ["--font-proof"]:
         return font_proof_main(argv[1:])
     check_only = "--check" in argv

@@ -64,6 +64,14 @@ def run(*args):
     return subprocess.run([sys.executable, "-I", TOOL] + list(args), capture_output=True, text=True)
 
 
+def run_narrow(*args, code_page="cp1252"):
+    """The tool with its output captured as Windows captures it, in a code page that holds few letters. Not under
+    -I, which passes over PYTHONIOENCODING; the lines come back with the code page's own decoding."""
+    env = dict(os.environ, PYTHONIOENCODING=code_page, PYTHONUTF8="0")
+    done = subprocess.run([sys.executable, TOOL] + list(args), capture_output=True, env=env)
+    return done.returncode, done.stdout.decode(code_page).splitlines(), done.stderr.decode(code_page).splitlines()
+
+
 def office(path, core=CORE, app=APP, extra=()):
     with zipfile.ZipFile(path, "w") as z:
         z.writestr("[Content_Types].xml", CONTENT_TYPES, compress_type=zipfile.ZIP_STORED)
@@ -732,6 +740,204 @@ class Video(Base):
                                       timeout=60)
                 self.assertEqual((0, note), (done.returncode, "note, its index" in done.stdout), done.stdout)
 
+    def test_a_note_on_a_name_the_output_cannot_write_stops_nothing(self):
+        end, _ = self.clean_pair()
+        folder = self.path("shared")
+        os.mkdir(folder)
+        shutil.copy(end, os.path.join(folder, "a \u65e5\u672c.mp4"))
+        note = os.path.join(folder, "a \\u65e5\\u672c.mp4") + ": clean; note, its index is at the end"
+        code, out, err = run_narrow("--check", folder)
+        self.assertEqual((0, 1, []), (code, len(out), err), out)
+        self.assertTrue(out[0].startswith(note), out)
+        named = self.clip(os.path.join("shared", "z.mp4"), "-flags:a", "+bitexact")
+        code, out, err = run_narrow("--check", folder)
+        self.assertEqual((1, 2, []), (code, len(out), err), out)
+        self.assertTrue(out[0].startswith(note), out)
+        self.assertTrue(out[1].startswith(named + ": names format title"), out)
+
+    def layout(self, path):
+        """Where each top-level box of an MP4 or MOV starts, by type, the last of a type winning."""
+        data, at, found = read(path), 0, {}
+        while at < len(data):
+            found[data[at + 4:at + 8].decode("latin-1")] = at
+            at += int.from_bytes(data[at:at + 4], "big")
+        return found
+
+    def assert_cut_refused(self, path, lengths, said="cut short"):
+        """Each cut of path is refused by a check and by a clear, and stays as it is with nothing beside it."""
+        whole, ext = read(path), os.path.splitext(path)[1]
+        folder = self.path("cuts-" + os.path.basename(path))
+        os.mkdir(folder)
+        p = os.path.join(folder, "cut" + ext)
+        for length in lengths:
+            with self.subTest(os.path.basename(path), kept=length, of=len(whole)):
+                self.assertLess(length, len(whole))
+                with open(p, "wb") as f:
+                    f.write(whole[:length])
+                done = run("--check", p)
+                self.assertEqual((2, ""), (done.returncode, done.stderr), done.stdout)
+                self.assertIn(p + ": not read, ", done.stdout)
+                self.assertIn(said, done.stdout)
+                done = run(p)
+                self.assertEqual((2, ""), (done.returncode, done.stdout), done.stderr)
+                self.assertIn(said, done.stderr)
+                self.assertEqual(whole[:length], read(p))
+                self.assertEqual(["cut" + ext], os.listdir(folder))
+
+    def cuts(self, path):
+        """Lengths that cut the media of a file with its index in front: none of it left, part of its header, one
+        byte, shares of it, and all but its last byte."""
+        at, size = self.layout(path), os.path.getsize(path)
+        media = at["mdat"] + 8
+        return [at["free"], at["free"] + 5, at["mdat"], at["mdat"] + 5, media, media + 1] + [
+            media + (size - media) * share // 100 for share in (10, 40, 75, 99)] + [size - 1]
+
+    def test_a_cut_movie_with_its_index_in_front_is_refused_at_every_length_and_left_as_it_is(self):
+        named = self.clip("named.mp4", "-flags:a", "+bitexact", *self.FRONT)
+        self.assertTrue(self.index_in_front(named))
+        self.assert_cut_refused(named, self.cuts(named))
+        index = self.layout(named)["moov"]
+        self.assert_cut_refused(self.clean_pair()[1], self.cuts(self.path("clean-front.mp4"))[::3])
+        for name, source in (("sound.m4a", self.SOUND), ("picture.m4v", self.PICTURE + ("-c:v", "mpeg4")),
+                             ("movie.mov", self.PICTURE + ("-c:v", "mpeg4"))):
+            p = self.made(name, *source, *self.FRONT, "-metadata", "title=draft")
+            at, size = self.layout(p)["mdat"], os.path.getsize(p)
+            self.assert_cut_refused(p, (at, at + 9, (at + size) // 2, size - 1))
+        # a cut inside the index; ffprobe opens some of these and says nothing
+        os.rename(named, self.path("index.mp4"))
+        self.assert_cut_refused(self.path("index.mp4"), (index + 8, index + 40, index + 900))
+
+    def test_a_cut_is_seen_when_the_media_box_runs_to_the_end_of_the_file(self):
+        p = self.clip("open.mp4", "-flags:a", "+bitexact", *self.FRONT)
+        data, at = bytearray(read(p)), self.layout(p)["mdat"]
+        data[at:at + 4] = bytes(4)  # a size of 0: the box ends where the file does, so only the index knows
+        with open(p, "wb") as f:
+            f.write(data)
+        self.assert_cut_refused(p, (at + 8, (at + len(data)) // 2, len(data) - 1))
+        self.assertEqual(0, run(p).returncode)
+        self.assertEqual((10, True), (self.frames(p), self.index_in_front(p)))
+        # the index alone, by hand: two chunks, the last of three samples of 5 bytes or of samples of one size, at
+        # 32 or 64 bit places. What ffprobe makes of a whole one is not looked at
+        def movie(places, sizes, length):
+            stbl = (iso_full_box(b"stsc", 0, struct.pack(">7I", 2, 1, 4, 1, 2, 3, 1)) + places + sizes)
+            tables = iso_box(b"trak", iso_box(b"mdia", iso_box(b"minf", iso_box(b"stbl", stbl))))
+            head = iso_box(b"ftyp", b"isom" + bytes(4)) + iso_box(b"moov", tables) + bytes(4) + b"mdat"
+            return head + bytes(length - len(head))
+        one_size, each = struct.pack(">II", 9, 7), struct.pack(">9I", 0, 7, 900, 900, 900, 900, 5, 5, 5)
+        for bits, places in ((32, iso_full_box(b"stco", 0, struct.pack(">III", 2, 400, 4000))),
+                             (64, iso_full_box(b"co64", 0, struct.pack(">IQQ", 2, 400, 4000)))):
+            for sizes, media_end in ((each, 4015), (one_size, 4001)):
+                for length, cut in ((media_end, False), (media_end - 1, True), (3999, True)):
+                    with self.subTest(bits=bits, media_end=media_end, length=length):
+                        with open(self.path("hand.mp4"), "wb") as f:
+                            f.write(movie(places, iso_full_box(b"stsz", 0, sizes), length))
+                        done = run("--check", self.path("hand.mp4"))
+                        self.assertEqual(cut, "cut short" in done.stdout, done.stdout)
+                        self.assertTrue(done.returncode == 2 or not cut, done.returncode)
+
+    def test_a_cut_fragmented_movie_is_refused_and_a_whole_one_is_cleared(self):
+        p = self.clip("fragments.mp4", "-flags:a", "+bitexact", "-g", "3", "-movflags", "+frag_keyframe+empty_moov")
+        data = read(p)
+        self.assertGreater(self.boxes(p).count("moof"), 2)
+        moof = data.index(b"moof") - 4
+        mdat = moof + int.from_bytes(data[moof:moof + 4], "big")
+        end = mdat + int.from_bytes(data[mdat:mdat + 4], "big")
+        self.assertEqual((b"mdat", b"moof"), (data[mdat + 4:mdat + 8], data[end + 4:end + 8]))
+        self.assert_cut_refused(p, (moof + 60, mdat, mdat + 5, mdat + 8, (mdat + end) // 2, end - 1, end + 60))
+        done = run(p)
+        self.assertEqual((0, 10), (done.returncode, self.frames(p)), done.stderr)
+
+    def test_a_cut_webm_or_mkv_is_refused_and_one_of_unknown_length_is_not(self):
+        for name, codec in (("clip.webm", "libvpx-vp9"), ("clip.mkv", "mpeg4")):
+            p = self.made(name, *self.PICTURE, "-c:v", codec, "-metadata", "title=draft")
+            data = read(p)
+            media = data.index(b"\x1f\x43\xb6\x75")  # the first cluster: the tracks stand before it
+            self.assert_cut_refused(p, (media, media + 30, (media + len(data)) // 2, len(data) - 1))
+            segment = data.index(b"\x18\x53\x80\x67") + 4
+            self.assertEqual(1, data[segment])  # the size takes eight bytes
+            live = self.path("live-" + name)
+            with open(live, "wb") as f:  # as a live recorder leaves it, which never knew the length
+                f.write(data[:segment] + b"\x01" + b"\xff" * 7 + data[segment + 8:])
+            for whole in (p, live):
+                with self.subTest(os.path.basename(whole)):
+                    self.assertEqual(1, run("--check", whole).returncode)
+                    done = run(whole)
+                    self.assertEqual((0, 10), (done.returncode, self.frames(whole)), done.stderr)
+
+    def test_a_whole_movie_is_never_taken_for_a_cut_one(self):
+        named = self.clip("named.mp4", "-flags:a", "+bitexact", *self.FRONT)
+        plain = read(named)
+        # sample sizes all equal: old QuickTime sound writes 1 there and packs 64 samples in 34 bytes
+        packed = self.made("packed.mov", *self.SOUND[:4], "-c:a", "adpcm_ima_qt", *self.FRONT)
+        self.assertTrue(self.index_in_front(packed))
+        raw = self.made("raw.mov", *self.SOUND[:4], "-c:a", "pcm_s16le", *self.FRONT)
+        self.assertEqual(2, plain.count(b"\x0curl \x00\x00\x00\x01"))  # two tracks, the media of each in this file
+        elsewhere = plain[:self.layout(named)["mdat"]].replace(b"url \x00\x00\x00\x01", b"url \x00\x00\x00\x00")
+        spare, at = bytearray(plain), plain.index(b"stco") + 8
+        count = int.from_bytes(plain[at:at + 4], "big")
+        self.assertGreater(count, 1)
+        spare[at:at + 4] = (count - 1).to_bytes(4, "big")  # the last place of the table is no chunk any more
+        spare[at + 4 * count:at + 4 * count + 4] = b"\xff" * 4
+        pieces = self.clip("fragments.mp4", "-flags:a", "+bitexact", "-g", "3", "-movflags",
+                           "+frag_keyframe+empty_moov")
+        pieces, at = bytearray(read(pieces)), self.layout(pieces)["mdat"]
+        del pieces[at + int.from_bytes(pieces[at:at + 4], "big"):]
+        pieces[at:at + 4] = bytes(4)
+        for what, data, ext, code in (("a last fragment that runs to the end of the file", bytes(pieces), ".mp4", 1),
+                                      ("spare bytes in a table of the index", bytes(spare), ".mp4", 1),
+                                      ("words after the media", plain + b"added later, no box at all", ".mp4", 1),
+                                      ("zero bytes after the media", plain + bytes(64), ".mp4", 1),
+                                      ("a spare box after the media", plain + iso_box(b"free", bytes(9)), ".mp4", 1),
+                                      ("sound in packed samples", read(packed), ".mov", 1),
+                                      ("raw sound", read(raw), ".mov", 1),
+                                      ("media kept in another file", elsewhere, ".mov", 1)):
+            with self.subTest(what):
+                p = self.path("whole" + ext)
+                with open(p, "wb") as f:
+                    f.write(data)
+                done = run("--check", p)
+                self.assertEqual((code, ""), (done.returncode, done.stderr), done.stdout)
+
+    def languages(self, path):
+        out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type:stream_tags=language",
+                              "-of", "json", path], capture_output=True, text=True, check=True).stdout
+        return [(s["codec_type"], s.get("tags", {}).get("language")) for s in json.loads(out)["streams"]]
+
+    def spoken(self, name, *flags):
+        """A clip with two sound tracks and a subtitle track, each in its own language."""
+        words = self.path("words.srt")
+        with open(words, "w", encoding="ascii") as f:
+            f.write("1\n00:00:00,000 --> 00:00:00,900\nhello\n")
+        return self.made(name, *self.PICTURE, "-f", "lavfi", "-i", "sine=duration=1", "-i", words, "-map", "0", "-map",
+                         "1", "-map", "1", "-map", "2", "-c:v", "mpeg4", "-c:a", "aac", "-metadata:s:a:0",
+                         "language=eng", "-metadata:s:a:1", "language=spa", "-metadata:s:s:0", "language=fre",
+                         "-metadata:s:a:0", "title=recorded by someone", *flags)
+
+    def test_the_language_of_each_sound_and_subtitle_track_stays(self):
+        tracks = [("audio", "eng"), ("audio", "spa"), ("subtitle", "fre")]
+        movie = self.made("two.mp4", "-i", self.spoken("source.mkv"), "-map", "0:v", "-map", "0:a", "-c", "copy")
+        for p, want in ((movie, tracks[:2]), (self.spoken("three.mkv", "-c:s", "copy"), tracks)):
+            with self.subTest(os.path.basename(p)):
+                before = self.languages(p)
+                self.assertEqual(want, before[1:])
+                done = run(p)
+                self.assertEqual((0, ""), (done.returncode, done.stderr))
+                self.assertEqual(before, self.languages(p))
+                self.assertNotIn(b"recorded by someone", read(p))
+                self.assertEqual((0, ""), (run("--check", p).returncode, run("--check", p).stdout))
+        # the check names the handler ffmpeg gives a subtitle track of an MP4, so the copy is read before that
+        p, copy = self.spoken("words.mp4", "-c:s", "mov_text"), self.path("copy.mp4")
+        staged_tool().video_scrub(p, copy)
+        self.assertEqual(tracks, self.languages(copy)[1:])
+
+    def test_a_language_that_is_no_language_code_goes(self):
+        for value, left in (("en-US", "en-US"), ("someone's machine", None), ("someone", None)):
+            with self.subTest(value):
+                p = self.made("odd.mkv", "-y", *self.SOUND, "-metadata:s:a:0", "language=" + value)
+                self.assertEqual([("audio", value)], self.languages(p))
+                self.assertEqual(0, run(p).returncode)
+                self.assertEqual([("audio", left)], self.languages(p))
+
     def test_encoder_tags_and_the_x264_note_go_and_every_frame_stays(self):
         p = self.clip("clip.mp4", "-flags:a", "+bitexact")
         self.assertIn(b"x264 - core", read(p))
@@ -1354,6 +1560,49 @@ class SvgFiles(Base):
             self.assertEqual(1, run("--check", p).returncode, name)
             self.assertEqual(2, run(p).returncode, name)
             self.assertEqual(body, read(p), name)
+
+
+class NarrowOutput(Base):
+    """Lines the output's code page cannot write: escaped, never an error, and the files after them still read."""
+
+    def folder(self):
+        """A named picture, a kind it does not read and a texture with a key of its own, each under or holding
+        letters the code page lacks, then a named picture with a plain name."""
+        for name, data in (("a \u65e5\u672c.png", tiny_png(b"prog")), ("b \U0001f600.gif", b"GIF89a\x00"),
+                           ("c.ktx2", ktx2([("\u043a\u043b\u044e\u0447", b"v")])), ("z.png", tiny_png(b"prog"))):
+            with open(self.path(name), "wb") as f:
+                f.write(data)
+        return [os.path.join(self.tmp, n) for n in ("a \\u65e5\\u672c.png", "b \\U0001f600.gif", "c.ktx2", "z.png")]
+
+    def test_a_check_writes_a_line_for_every_file(self):
+        a, b, c, z = self.folder()
+        self.assertEqual((2, [a + ": names tEXt", b + ": not read, meta-scrub does not handle .gif files",
+                              c + ": names key \\u043a\\u043b\\u044e\\u0447", z + ": names tEXt"], []),
+                         run_narrow("--check", self.tmp))
+
+    def test_a_clear_goes_on_to_the_last_file_and_exits_0(self):
+        a, b, c, z = self.folder()
+        for name in ("b \U0001f600.gif", "c.ktx2"):
+            os.remove(self.path(name))
+        self.assertEqual((0, [a + ": cleared tEXt", z + ": cleared tEXt"], []), run_narrow(self.tmp))
+        for name in ("a \u65e5\u672c.png", "z.png"):
+            self.assertEqual(tiny_png(), read(self.path(name)))
+
+    def test_a_refused_file_or_a_missing_one_is_told_on_stderr(self):
+        a, b, c, z = self.folder()
+        code, out, err = run_narrow(self.tmp)
+        self.assertEqual((2, [a + ": cleared tEXt", z + ": cleared tEXt"]), (code, out))
+        self.assertEqual([True, True], [e.startswith("meta-scrub: " + p + ": ") for e, p in zip(err, (b, c))], err)
+        self.assertEqual((2, [], ["meta-scrub: %s: no such file or folder" % os.path.join(self.tmp, "no \\u65e5")]),
+                         run_narrow(self.path("no \u65e5")))
+
+    def test_a_font_proof_names_a_table_whose_tag_it_cannot_write(self):
+        for name, extra in (("old.ttf", {}), ("new.ttf", {"\xe9abc": b"\x00" * 4})):
+            with open(self.path(name), "wb") as f:
+                f.write(font_sfnt(dict(font_tables(), **extra)))
+        said = "PROOF REFUSED file unreadable (damaged font: a table tag '\\xe9abc' that is not text)"
+        self.assertEqual((3, [said], []),
+                         run_narrow("--font-proof", self.path("old.ttf"), self.path("new.ttf"), code_page="ascii"))
 
 
 class Walk(Base):
