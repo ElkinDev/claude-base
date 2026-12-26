@@ -20,6 +20,12 @@ Office document leaves with its core properties cleared. It covers every kind th
         tag it would show turned, so rotate it first.
   .webp  the EXIF, XMP and C2PA chunks, with the VP8X flags that announced them, and any data after
         the picture. No dependency, no re-encode.
+  .ico  its PNG pictures cleared as above, its bitmaps copied byte for byte, and any bytes that no picture
+        owns (between, inside or after them) dropped. A bitmap with a header other than the plain 40 byte
+        one is refused. No dependency, no re-encode.
+  .icns  the name, info and icnV blocks and any bytes after the last block, dropped; its PNG pictures
+        cleared as above; raw and ARGB pictures copied byte for byte, and the table of contents written
+        again. A JPEG 2000 picture or a block it does not know is refused. No dependency, no re-encode.
   .avif  a still image (ftyp, one meta box, mdat): a handler name other than the generic ones, blanked
         in place so every offset holds. An Exif or XMP item, another item kind, an item name, a box
         outside the ones a still image uses (at the top level, in meta and among the item
@@ -51,7 +57,8 @@ Office document leaves with its core properties cleared. It covers every kind th
         named and refused, since clearing it would change the model. An embedded texture of another
         kind, an image in a data URI or a chunk it does not know is refused. No dependency.
   .mp4 .mov .m4a .m4v .webm .mkv  the container and stream tags, the encoder tags, and on H.264 the SEI units
-        where x264 writes its name and settings, by an ffmpeg stream copy (no re-encode). Needs
+        where x264 writes its name and settings, by an ffmpeg stream copy (no re-encode); a WebM or MKV
+        stream's alpha_mode 1 flag is kept, since it names nothing and a browser needs it. Needs
         ffmpeg and ffprobe on PATH. A name written inside the frames is out of a stream copy's
         reach (ffmpeg's own AAC encoder writes one unless the encode took -flags +bitexact, x265
         writes one unless it took -x265-params info=0): such a file is refused and left as it is.
@@ -117,7 +124,7 @@ OFFICE = {".docx", ".xlsx", ".pptx", ".docm", ".xlsm", ".pptm"}
 VIDEO = {".mp4", ".mov", ".m4a", ".m4v", ".webm", ".mkv"}
 FONTS = {".ttf", ".otf", ".woff", ".woff2"}
 KINDS = OFFICE | VIDEO | FONTS | {".pdf", ".png", ".jpg", ".jpeg", ".webp", ".avif", ".glb", ".ktx2", ".hdr", ".ply",
-                                  ".sog", ".spz", ".svg"}
+                                  ".sog", ".spz", ".svg", ".ico", ".icns"}
 # kinds that can carry a name too, which this tool does not clear: named, never passed in silence
 NOT_READ = {".avi", ".wmv", ".flv", ".gif", ".heic", ".heif", ".tif",
             ".tiff", ".bmp", ".psd", ".mp3", ".wav", ".flac", ".ogg", ".opus", ".aac", ".odt",
@@ -468,6 +475,122 @@ def webp_clean(data):
 # data reference, and an encoder name in the bytes, matched whole so the picture's random bytes do not read
 # as one. The compressed picture inside a sequence header or frame unit is searched only for those names,
 # as a video stream is: text coded into it by hand would pass.
+ICNS_DROP = {b"name", b"info", b"icnV"}  # the icon's own name, the tool's property list and its version
+ICNS_RAW = {b"ICON", b"ICN#", b"icm#", b"icm4", b"icm8", b"ics#", b"ics4", b"ics8", b"icl4", b"icl8", b"ich#", b"ich4", b"ich8",
+            b"is32", b"il32", b"ih32", b"it32", b"s8mk", b"l8mk", b"h8mk", b"t8mk"}  # pixels and masks, no room for a name
+ICNS_PICTURES = {b"icp4", b"icp5", b"icp6", b"ic04", b"ic05", b"ic07", b"ic08", b"ic09", b"ic10", b"ic11", b"ic12", b"ic13",
+                 b"ic14", b"icsb", b"icsB", b"sb24", b"SB24"}  # a PNG, or ARGB pixels
+
+
+def ico_bitmap(image, what):
+    """The length of one icon bitmap: its header, colour table, colours and mask."""
+    if len(image) < 40 or int.from_bytes(image[:4], "little") != 40:
+        raise Refused("%s has a header this tool does not know" % what)
+    width, height, planes, bits, packing = struct.unpack("<iiHHI", image[4:20])
+    used = int.from_bytes(image[32:36], "little")
+    if width <= 0 or height == 0 or bits not in (1, 4, 8, 16, 24, 32) or packing not in (0, 3) or used > 256:
+        raise Refused("%s is not a plain bitmap" % what)
+    rows = abs(height) // 2  # the colours and the mask stand one over the other
+    table = 12 if packing == 3 else 4 * (used or 1 << bits) if bits <= 8 else 4 * used
+    colours = 40 + table + (width * bits + 31) // 32 * 4 * rows
+    if len(image) < colours:
+        raise Refused("%s ends before its last row" % what)
+    return min(len(image), colours + (width + 31) // 32 * 4 * rows)
+
+
+def ico_parts(data):
+    """([(its 16 byte entry, its picture without what follows it)], the names found) of an icon file."""
+    count = int.from_bytes(data[4:6], "little")
+    if data[:4] != b"\0\0\1\0" or not count or len(data) < 6 + 16 * count:
+        raise Refused("not an ICO file")
+    parts, found, owned = [], set(), [(0, 6 + 16 * count)]
+    for number in range(count):
+        entry = data[6 + 16 * number:22 + 16 * number]
+        size, start = struct.unpack("<II", entry[8:])
+        image, what = data[start:start + size], "picture %d" % (number + 1)
+        if start < 6 + 16 * count or not size or start + size > len(data):
+            raise Refused("%s lies outside the file" % what)
+        if image.startswith(PNG_SIGNATURE):
+            chunks = list(png_chunks(image))
+            if not chunks or chunks[-1][0] != b"IEND" or len(chunks[-1][1]) != 12:
+                raise Refused("%s is a PNG that ends too early" % what)
+            length = 8 + sum(len(chunk) for _, chunk in chunks)
+            found.update(png_names(image))
+        else:
+            length = ico_bitmap(image, what)
+        if image[length:].strip(b"\0"):
+            found.add("data after a picture")
+        owned.append((start, start + size))
+        parts.append((entry, image[:length]))
+    end = 0
+    for first, last in sorted(owned):
+        if data[end:first].strip(b"\0"):
+            found.add("data between the pictures")
+        end = max(end, last)
+    if data[end:].strip(b"\0"):
+        found.add("data after the last picture")
+    return parts, sorted(found)
+
+
+def ico_names(data):
+    return ico_parts(data)[1]
+
+
+def ico_clean(data):
+    parts, _ = ico_parts(data)
+    entries, body, at, placed = b"", b"", 6 + 16 * len(parts), {}
+    for entry, image in parts:
+        image = png_clean(image) if image.startswith(PNG_SIGNATURE) else image
+        if image not in placed:  # two entries may share one picture
+            placed[image] = at + len(body)
+            body += image
+        entries += entry[:8] + struct.pack("<II", len(image), placed[image])
+    return data[:6] + entries + body
+
+
+def icns_parts(data):
+    """([(block type, its bytes)], the names found) of a Mac icon file."""
+    total = int.from_bytes(data[4:8], "big")
+    if data[:4] != b"icns" or total < 8 or total > len(data):
+        raise Refused("not a whole ICNS file")
+    parts, found, at = [], set(), 8
+    while at < total:
+        block, size = data[at:at + 4], int.from_bytes(data[at + 4:at + 8], "big")
+        said = ascii(block.decode("latin-1"))[1:-1]
+        if size < 8 or at + size > total:
+            raise Refused("block %s is damaged" % said)
+        body = data[at + 8:at + size]
+        if block in ICNS_DROP:
+            found.add("%s block" % said)
+        elif block in ICNS_PICTURES and body.startswith(PNG_SIGNATURE):
+            chunks = list(png_chunks(body))
+            if not chunks or chunks[-1][0] != b"IEND" or len(chunks[-1][1]) != 12:
+                raise Refused("the PNG of block %s ends too early" % said)
+            found.update(png_names(body))
+            if body[8 + sum(len(chunk) for _, chunk in chunks):].strip(b"\0"):
+                found.add("data after a picture")
+        elif not (block in ICNS_RAW or block == b"TOC " or (block in ICNS_PICTURES and body.startswith(b"ARGB"))):
+            raise Refused("block %s is of a kind this tool does not read" % said)
+        parts.append((block, body))
+        at += size
+    if data[total:].strip(b"\0"):
+        found.add("data after the last block")
+    return parts, sorted(found)
+
+
+def icns_names(data):
+    return icns_parts(data)[1]
+
+
+def icns_clean(data):
+    kept = [(block, png_clean(body) if body.startswith(PNG_SIGNATURE) and block in ICNS_PICTURES else body)
+            for block, body in icns_parts(data)[0] if block not in ICNS_DROP]
+    table = b"".join(block + struct.pack(">I", 8 + len(body)) for block, body in kept if block != b"TOC ")
+    out = b"".join(block + struct.pack(">I", 8 + len(body)) + body
+                   for block, body in ((b, table if b == b"TOC " else body) for b, body in kept))
+    return b"icns" + struct.pack(">I", 8 + len(out)) + out
+
+
 AVIF_PLAIN_HANDLERS = {"", "PictureHandler"}
 AVIF_PLAIN_ITEM_NAMES = {"", "Color", "Image"}
 AVIF_PADDING = {b"free", b"skip"}
@@ -2076,8 +2199,11 @@ def video_check(path):
              if k not in VIDEO_PLAIN_FORMAT_TAGS and v != "" and not (matroska and v == "Lavf")]
     for stream in probe.get("streams", []):
         for k, v in (stream.get("tags") or {}).items():
-            # Matroska and WebM carry a DURATION tag on every stream, a time and nothing else
+            # Matroska and WebM carry a DURATION tag on every stream, a time and nothing else; alpha_mode 1 is
+            # the flag a VP9 stream with an alpha track needs, or a browser plays it opaque, and names nothing (a remux
+            # that sets it writes the AlphaMode element and also a SimpleTag that reads back as ALPHA_MODE)
             if (k == "language" or v == "" or (matroska and k == "DURATION")
+                    or (matroska and k.lower() == "alpha_mode" and v == "1")
                     or (k == "handler_name" and v in VIDEO_PLAIN_HANDLERS)):
                 continue
             found.append("stream %s %s" % (stream.get("index"), k))
@@ -2212,6 +2338,9 @@ def video_scrub(path, tmp):
             # NAL type 6 is SEI on H.264 only; x264 writes its name and settings there
             command += ["-bsf:%d" % index, "filter_units=remove_types=6"]
         command += ["-metadata:s:%d" % index, "handler_name=", "-metadata:s:%d" % index, "encoder="]
+        if any(k.lower() == "alpha_mode" and v == "1" for k, v in (stream.get("tags") or {}).items()) and os.path.splitext(path)[1].lower() in (".webm", ".mkv"):
+            # -map_metadata -1 drops the alpha flag, and a browser then plays the alpha track as opaque black
+            command += ["-metadata:s:%d" % index, "alpha_mode=1"]
     command.append(tmp)
     done = subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace")
     if done.returncode != 0:
@@ -2224,7 +2353,7 @@ HANDLERS.update({ext: (bytes_check(names), bytes_scrub(clean)) for ext, names, c
     (".webp", webp_names, webp_clean), (".avif", avif_names, avif_clean), (".glb", glb_names, glb_clean),
     (".ktx2", ktx2_names, ktx2_clean),
     (".hdr", hdr_names, hdr_clean), (".ply", ply_names, ply_clean), (".spz", spz_names, spz_clean),
-    (".svg", svg_names, svg_clean))})
+    (".svg", svg_names, svg_clean), (".ico", ico_names, ico_clean), (".icns", icns_names, icns_clean))})
 HANDLERS[".sog"] = (sog_check, sog_scrub)
 HANDLERS.update({ext: (office_check, office_scrub) for ext in OFFICE})
 HANDLERS.update({ext: (video_check, video_scrub) for ext in VIDEO})

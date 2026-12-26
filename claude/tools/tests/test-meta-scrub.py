@@ -988,6 +988,68 @@ class Video(Base):
         self.assertEqual(before, read(p))
 
 
+@unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "needs ffmpeg and ffprobe")
+class WebmAlpha(Base):
+    FLAG = b"\x53\xc0\x81\x01"  # the AlphaMode element of the picture track, set to 1
+
+    def made(self, name, source, *flags):
+        p = self.path(name)
+        done = subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=64x64:rate=10:duration=1" + source,
+                               "-c:v", "libvpx-vp9", "-flags:v", "+bitexact", "-metadata", "title=draft"] + list(flags) + [p],
+                              capture_output=True, text=True)
+        if done.returncode != 0:
+            self.skipTest("this ffmpeg cannot write VP9: " + done.stderr.strip()[-80:])
+        return p
+
+    def alpha_mode(self, path):
+        out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream_tags", "-of", "json", path],
+                             capture_output=True, text=True, check=True).stdout
+        return [v for stream in json.loads(out)["streams"] for k, v in stream.get("tags", {}).items()
+                if k.lower() == "alpha_mode"]
+
+    def pictures(self, path):
+        """One line a frame, its colours and its alpha: the libvpx decoder reads both."""
+        out = subprocess.run(["ffmpeg", "-v", "error", "-c:v", "libvpx-vp9", "-i", path, "-pix_fmt", "yuva420p",
+                              "-f", "framehash", "-hash", "sha256", "-"], capture_output=True, text=True, check=True).stdout
+        return [line.split(",")[-1].strip() for line in out.splitlines() if not line.startswith("#")]
+
+    def test_a_clear_keeps_the_alpha_flag_and_drops_every_other_text_in_that_field(self):
+        ramp = ",format=yuva420p,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='X*4'"
+        opaque = self.pictures(self.made("opaque.webm", ",format=yuva420p", "-pix_fmt", "yuva420p"))
+        for name in ("a.webm", "a.mkv"):
+            with self.subTest(name):
+                p = self.made(name, ramp, "-pix_fmt", "yuva420p")
+                before = self.pictures(p)
+                self.assertEqual((["1"], 1, 10), (self.alpha_mode(p), read(p).count(self.FLAG), len(before)))
+                self.assertNotEqual(opaque, before)  # the alpha is in what the frames are compared by
+                done = run("--check", p)
+                self.assertEqual(1, done.returncode)
+                self.assertIn("format title", done.stdout)
+                self.assertNotIn("alpha_mode", done.stdout.lower())
+                self.assertEqual(0, run(p).returncode)
+                self.assertEqual((["1"], 1), (self.alpha_mode(p), read(p).count(self.FLAG)))
+                self.assertEqual(before, self.pictures(p))
+                after = read(p)
+                self.assertNotIn(b"draft", after)
+                done = run("--check", p)
+                self.assertEqual((0, ""), (done.returncode, done.stdout))
+                self.assertEqual(0, run(p).returncode)
+                self.assertEqual(after, read(p))
+                # a cleared file reads its flag back in capitals; edited and cleared again, it keeps it
+                again = self.path("again-" + name)
+                subprocess.run(["ffmpeg", "-v", "error", "-i", p, "-c", "copy", "-metadata", "title=draft", again], check=True)
+                self.assertEqual(0, run(again).returncode)
+                self.assertEqual((["1"], 1), (self.alpha_mode(again), read(again).count(self.FLAG)))
+                self.assertEqual(before, self.pictures(again))
+        with self.subTest("another text in the field"):
+            p = self.made("b.webm", "", "-pix_fmt", "yuv420p", "-metadata:s:v:0", "alpha_mode=Some Studio")
+            self.assertEqual(["Some Studio"], self.alpha_mode(p))
+            self.assertIn("stream 0 alpha_mode", run("--check", p).stdout.lower())
+            self.assertEqual(0, run(p).returncode)
+            self.assertEqual([], self.alpha_mode(p))
+            self.assertNotIn(b"Some Studio", read(p))
+
+
 class WebpFiles(Base):
     def test_exif_xmp_and_c2pa_chunks_go_the_flags_follow_and_every_other_chunk_stays_byte_for_byte(self):
         p = self.path("a.webp")
@@ -1561,6 +1623,152 @@ class SvgFiles(Base):
             self.assertEqual(1, run("--check", p).returncode, name)
             self.assertEqual(2, run(p).returncode, name)
             self.assertEqual(body, read(p), name)
+
+
+def icon_png(side, text=None, end=b""):
+    """A PNG of side by side pixels, no two rows alike, with a tEXt chunk when text is given."""
+    rows = b"".join(b"\x00" + bytes((x * 5 + y * 3 + c * 60) % 256 for x in range(side) for c in range(4)) for y in range(side))
+    return (b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", side.to_bytes(4, "big") * 2 + bytes([8, 6, 0, 0, 0]))
+            + (png_chunk(b"tEXt", b"Software\x00" + text) if text else b"")
+            + png_chunk(b"IDAT", zlib.compress(rows)) + png_chunk(b"IEND", b"") + end)
+
+
+def icon_bitmap(side, bits=32, table=0, packing=0, used=0, header=40):
+    """An icon's bitmap: its header, a colour table of so many bytes, the colours and the mask."""
+    row = (side * bits + 31) // 32 * 4
+    return (struct.pack("<IiiHHIIiiII", header, side, side * 2, 1, bits, packing, 0, 0, 0, used, 0)
+            + bytes(n * 37 % 256 for n in range(table)) + bytes((n * 7 + n // row * 3) % 256 for n in range(row * side))
+            + bytes((side + 31) // 32 * 4 * side))
+
+
+def ico(*pictures, gap=b"", end=b""):
+    """An icon file of (side, picture) pairs; a picture given twice is written once, for both its entries."""
+    entries, body, placed = b"", b"", {}
+    for side, picture in pictures:
+        if picture not in placed:
+            body += gap
+            placed[picture] = 6 + 16 * len(pictures) + len(body)
+            body += picture
+        bits = 32 if picture.startswith(b"\x89PNG") else int.from_bytes(picture[14:16], "little")
+        entries += struct.pack("<BBBBHHII", side % 256, side % 256, 0, 0, 1, bits, len(picture), placed[picture])
+    return struct.pack("<HHH", 0, 1, len(pictures)) + entries + body + end
+
+
+def icns(*blocks, end=b""):
+    body = b"".join(kind + (8 + len(data)).to_bytes(4, "big") + data for kind, data in blocks)
+    return b"icns" + (8 + len(body)).to_bytes(4, "big") + body + end
+
+
+def icns_table(*blocks):
+    """The table of contents a Mac icon opens with: each block's type and length."""
+    return b"TOC ", b"".join(kind + (8 + len(data)).to_bytes(4, "big") for kind, data in blocks)
+
+
+class IconFiles(Base):
+    def written(self, name, data):
+        p = self.path(name)
+        with open(p, "wb") as f:
+            f.write(data)
+        return p
+
+    def pixels(self, data):
+        """{size: its pixels} of every picture in an icon file, as Pillow opens it; {} without Pillow."""
+        if not has("PIL"):
+            return {}
+        from PIL import Image
+        out = {}
+        with Image.open(io.BytesIO(data)) as im:
+            sizes = sorted(im.info["sizes"])
+        for size in sizes:
+            with Image.open(io.BytesIO(data)) as im:
+                if im.format == "ICNS":
+                    picture = im.icns.getimage(size)
+                else:
+                    im.size, picture = size, im
+                    im.load()
+                out[size] = picture.convert("RGBA").tobytes()
+        return out
+
+    def assert_cleared(self, name, named, clean, words):
+        p = self.written(name, named)
+        done = run("--check", p)
+        self.assertEqual((1, named), (done.returncode, read(p)))
+        self.assertEqual([p + ": names " + ", ".join(sorted(words))], done.stdout.splitlines())
+        done = run(p)
+        self.assertEqual((0, ""), (done.returncode, done.stderr))
+        self.assertEqual(clean, read(p))
+        done = run("--check", p)
+        self.assertEqual((0, ""), (done.returncode, done.stdout))
+        self.assertEqual(self.pixels(named), self.pixels(clean))
+
+    def test_an_icon_loses_every_name_and_every_picture_stays_byte_for_byte(self):
+        small, table, large = icon_bitmap(16), icon_bitmap(20, bits=8, table=1024), icon_png(48)
+        self.assert_cleared(
+            "a.ico",
+            ico((16, small + b"one"), (20, table), (32, icon_png(32, b"Some Editor 3.1")), (48, large + b"two"),
+                (48, large + b"two"), gap=b"three", end=b"four"),
+            ico((16, small), (20, table), (32, icon_png(32)), (48, large), (48, large)),
+            ["tEXt", "data after a picture", "data between the pictures", "data after the last picture"])
+
+    def test_a_bitmap_of_any_depth_is_measured_to_its_last_byte(self):
+        for bits, table, packing, used in ((1, 8, 0, 0), (4, 64, 0, 0), (8, 1024, 0, 0), (8, 40, 0, 10), (16, 0, 0, 0),
+                                           (16, 12, 3, 0), (24, 0, 0, 0), (24, 20, 0, 5), (32, 12, 3, 0)):
+            with self.subTest(bits=bits, table=table):
+                bitmap = icon_bitmap(20, bits, table, packing, used)
+                p = self.written("a.ico", ico((20, bitmap + b"someone")))
+                self.assertEqual([p + ": names data after a picture"], run("--check", p).stdout.splitlines())
+                self.assertEqual(0, run(p).returncode)
+                self.assertEqual(ico((20, bitmap)), read(p))
+
+    def test_a_mac_icon_loses_its_name_blocks_and_its_table_of_contents_is_written_again(self):
+        named = ((b"ic07", icon_png(128, b"Some Editor 3.1")), (b"ic08", icon_png(256, end=b"one")))
+        clean = ((b"ic07", icon_png(128)), (b"ic08", icon_png(256)))
+        self.assert_cleared(
+            "a.icns",
+            icns(icns_table(*named), (b"icnV", b"\x43\x9f\x00\x00"), *named, (b"name", b"a draft"),
+                 (b"info", b"bplist someone"), end=b"two"),
+            icns(icns_table(*clean), *clean),
+            ["tEXt", "data after a picture", "name block", "info block", "icnV block", "data after the last block"])
+
+    def test_a_clean_icon_is_clean_and_left_as_it_is(self):
+        for name, data in (
+                ("a.ico", ico((16, icon_bitmap(16)), (20, icon_bitmap(20, bits=4, table=64)), (32, icon_png(32)))),
+                ("zeros.ico", ico((16, icon_bitmap(16) + bytes(4)), (32, icon_png(32)), gap=bytes(2), end=bytes(6))),
+                ("a.icns", icns((b"ic07", icon_png(128)), (b"ic04", b"ARGB" + b"\x01" * 40), (b"s8mk", bytes(256)))),
+                ("zeros.icns", icns((b"ic07", icon_png(128, end=bytes(3))), end=bytes(5)))):
+            with self.subTest(name):
+                p = self.written(name, data)
+                for args in (("--check", p), (p,)):
+                    done = run(*args)
+                    self.assertEqual((0, "", ""), (done.returncode, done.stdout, done.stderr))
+                self.assertEqual(data, read(p))
+
+    def test_an_icon_it_cannot_read_whole_is_refused_and_left_as_it_is(self):
+        one = ico((16, icon_bitmap(16)))
+        for name, data, said in (
+                ("header.ico", ico((16, icon_bitmap(16, header=124))), "picture 1 has a header this tool does not know"),
+                ("bits.ico", ico((16, icon_bitmap(16, bits=2))), "picture 1 is not a plain bitmap"),
+                ("rows.ico", ico((16, icon_bitmap(16)[:300])), "picture 1 ends before its last row"),
+                ("cut.ico", one[:300], "picture 1 lies outside the file"),
+                ("inside.ico", one[:18] + (6).to_bytes(4, "little") + one[22:], "picture 1 lies outside the file"),
+                ("png.ico", ico((32, icon_png(32)[:-12])), "picture 1 is a PNG that ends too early"),
+                ("empty.ico", ico(), "not an ICO file"),
+                ("cursor.ico", b"\x00\x00\x02\x00" + one[4:], "not an ICO file"),
+                ("jpeg2000.icns", icns((b"ic09", b"\x00\x00\x00\x0cjP  " + bytes(30))),
+                 "block ic09 is of a kind this tool does not read"),
+                ("unknown.icns", icns((b"zzzz", b"someone")), "block zzzz is of a kind this tool does not read"),
+                ("png.icns", icns((b"ic07", icon_png(128)[:-12])), "the PNG of block ic07 ends too early"),
+                ("short.icns", icns()[:4] + (16).to_bytes(4, "big") + b"s8mk" + (4).to_bytes(4, "big"), "block s8mk is damaged"),
+                ("long.icns", icns()[:4] + (16).to_bytes(4, "big") + b"s8mk" + (99).to_bytes(4, "big"), "block s8mk is damaged"),
+                ("cut.icns", icns((b"ic07", icon_png(128)))[:-9], "not a whole ICNS file")):
+            with self.subTest(name):
+                p = self.written(name, data)
+                done = run("--check", p)
+                self.assertEqual((2, [p + ": not read, " + said]), (done.returncode, done.stdout.splitlines()))
+                done = run(p)
+                self.assertEqual((2, "", ["meta-scrub: " + p + ": " + said]),
+                                 (done.returncode, done.stdout, done.stderr.splitlines()))
+                self.assertEqual(data, read(p))
 
 
 class NarrowOutput(Base):
