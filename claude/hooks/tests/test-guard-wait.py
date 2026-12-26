@@ -748,13 +748,41 @@ for name, held in {"no JSON": "{nope", "a list": "[1]", "programs that are no li
          waits(far, settings=broken) == (0, "") and "limit is 60 s" in text and "broken.json" in text, text)
 with open(broken, "w", encoding="utf-8") as handle:
     json.dump({"programs": [7, {"until": "--until"}, {"name": "wait-file.py", "until": "--until", "clock": "%Y%m%d%H%M%S"}]}, handle)
-case("WaitProgramTest: an entry with no name hides no other", bool(reason(waits(far, settings=broken)[1])))
+text = reason(waits(far, settings=broken)[1])
+case("WaitProgramTest: an entry with no name hides no other, and the refusal names the file", "limit is 240 s" in text and "broken.json" in text, text)
 case("WaitProgramTest: a main session waits", waits(far, agent="") == (0, ""))
 case("WaitProgramTest: a background call passes", waits(far, tool_input={"run_in_background": True}) == (0, ""))
 unread = [waits("python wait-file.py --until $LATER --all a.exit", agent="unread") for _ in range(3)]
 case("WaitProgramTest: an end that cannot be read is one of the two waits",
      unread[:2] == [(0, "")] * 2 and "third wait" in reason(unread[2][1]), str(unread))
 case("WaitProgramTest: a sleep over 60 s beside it is refused as before", "limit is 60 s" in reason(waits("sleep 90; " + near % until(20))[1]))
+bare = "python wait-minute.py a.exit %s 99b"
+for name, end in {"HH:MM": until(1800, "%H:%M"), "the clock of the entry": until(1800, "%Y%m%d%H%M"),
+                  "a date that moves it": "$(date -d '+9 min' +%H:%M)", "a date in the form of the entry": "\"$(date -d '+9 min' +%Y%m%d%H%M)\"",
+                  "a start and an end": "%s %s" % (until(-600, "%H:%M"), until(1800, "%H:%M")),
+                  "a variable": "$T"}.items():
+    said = waits("T=$(date -d '+9 min' +%H:%M); " + bare % end)
+    case("WaitProgramTest: refused at the first call, a clock with no option: %s" % name, "limit is 240 s" in reason(said[1]), str(said))
+said = waits("bash work-hold.sh a.exit " + until(1800, "%H:%M"))
+case("WaitProgramTest: refused at the first call, a clock where the entry has no option for one", "limit is 240 s" in reason(said[1]), str(said))
+for name, command in {
+        "a near clock": bare % "$(date -d '+2 min' +%H:%M)", "no clock at all": bare % "part-3",
+        "numbers that are no clock": bare % "20261226 1226143015 2026122614 25:61", "a clock that has passed": bare % until(-600, "%H:%M"),
+        "an option whose clock cannot be read beside a clock": "python wait-minute.py --until $LATER " + until(1800, "%H:%M")}.items():
+    said = [waits(command, agent="no option " + name) for _ in range(3)]
+    case("WaitProgramTest: with no option it is one of the two waits: %s" % name,
+         said[:2] == [(0, "")] * 2 and "third wait" in reason(said[2][1]), str(said))
+for name, command in {
+        "uv run": "uv run wait-file.py --until " + until(600), "uv run with options": "uv run --with x -q python wait-file.py --until " + until(600),
+        "xargs": "echo a.exit | xargs -n 1 -I{} python wait-file.py --until %s --all {}" % until(600),
+        "an interpreter from outside": '"$PY" tools/wait-file.py --until ' + until(600), "any program from outside": "$RUN wait-file.py --until " + until(600),
+        "a script that the call pipes into a shell": "cat <<'E' | bash\npython wait-file.py --until %s\nE" % until(600)}.items():
+    said = waits(command)
+    case("WaitProgramTest: refused: %s" % name, "limit is 240 s" in reason(said[1]), str(said))
+for name, command in {"bash -n": "bash -n job-hold.sh --seconds 900", "bash -n with flags": "bash -x -n job-hold.sh --seconds 900",
+                      "bash -n of the marker": "bash -n tools/wait-marker.sh a.exit 270; ls job-hold.sh", "node --check": "node --check wait-file.py"}.items():
+    said = [waits(command, agent="only read " + name) for _ in range(3)]
+    case("WaitProgramTest: a check of the syntax is no wait: %s" % name, said == [(0, "")] * 3, str(said))
 with ThreadPoolExecutor(6) as pool:
     said = list(pool.map(lambda _: waits(near % until(200), agent="wait burst"), range(6)))
 case("WaitProgramTest: of six waits sent in one message two pass", sum(out == "" for _, out in said) == 2, str(said))
@@ -817,18 +845,97 @@ SLEEPS = {
     "node timers/promises": MODULE + "\"import { setTimeout } from 'timers/promises'; await setTimeout(90000)\"",
     "node and a clock": MODULE + "'const t = Date.now(); while (Date.now() - t < 120000) { %s }'" % PAUSE % 500,
     "node and a deadline": MODULE + "'const end = Date.now() + 120000; while (Date.now() < end) { %s }'" % PAUSE % 500}
+SLEEPS.update({
+    "a counter": PY % "i=0\nwhile i<60: time.sleep(10); i+=1", "a counter in python -c": "python -c 'import time\ni=0\nwhile i<60: time.sleep(10); i+=1'",
+    "a counter that goes down": PY % "n = 30\nwhile n > 0:\n    time.sleep(10)\n    n -= 1",
+    "a counter that is true": PY % "n = 30\nwhile n and not os.path.exists('a'):\n    time.sleep(10)\n    n -= 1",
+    "a counter written out": PY % "i = 0\nwhile 60 != i:\n    i = i + 1\n    time.sleep(10)",
+    "a counter in the test": PY % "i = 0\nwhile (i := i + 1) < 60: time.sleep(10)",
+    "a counter that breaks": PY % "i = 0\nwhile True:\n    i += 1\n    if i >= 30 or os.path.exists('a'): break\n    time.sleep(5)",
+    "itertools.count": PY % "import itertools\nfor i in itertools.count():\n    if i > 30 or os.path.exists('a'): break\n    time.sleep(5)",
+    "a comprehension": PY % "any(time.sleep(10) or os.path.exists('a') for _ in range(60))",
+    "enumerate": PY % "for i, k in enumerate(range(60)): time.sleep(10)",
+    "a counter around work": PY % "i = 0\nwhile i < 20:\n    os.system('make')\n    time.sleep(10)\n    i += 1",
+    "node and a while with a counter": MODULE + "'let i = 0; while (i < 60) { %s; i++ }'" % PAUSE % 5000,
+    "node and a while that counts in its test": MODULE + "'let i = 0; while (i++ < 60) %s;'" % PAUSE % 5000,
+    "node and a counter that goes down": MODULE + "'for (let i = 60; i > 0; i--) { %s }'" % PAUSE % 5000,
+    "node and a counter written out": MODULE + "'let n = 60; while (n !== 0) { n = n - 1; %s }'" % PAUSE % 5000,
+    "node and a do loop": MODULE + "'let i = 0; do { %s; i += 2 } while (i < 60 && !done())'" % PAUSE % 5000,
+    "node and a counter that breaks": MODULE + "'let i = 0; for (;;) { if (++i > 60) break; %s }'" % PAUSE % 5000,
+    "node and a limit in a name": MODULE + "'const LAST = 60; for (let i = 0; i < LAST; i++) { %s }'" % PAUSE % 5000,
+    "node and minutes as a product": MODULE + "'const end = Date.now() + 5 * 60 * 1000; while (Date.now() < end) { %s }'" % PAUSE % 500,
+    "node and a limit of a clock in a name": MODULE + "'const LAST = 90000, t = Date.now(); while (Date.now() - t < LAST) { %s }'" % PAUSE % 500,
+    "node and a deadline that breaks": MODULE + "'const t = Date.now(); while (true) { if (ok() || Date.now() - t > 90000) break; %s }'" % PAUSE % 500,
+    "code that the call pipes into python": "cat <<'E' | python -\nimport time\ntime.sleep(90)\nE", "echo into python": "echo 'import time; time.sleep(90)' | python3",
+    "uv run and a heredoc": "uv run python - <<'E'\nimport time\ntime.sleep(90)\nE", "an interpreter from outside": "\"$PY\" - <<'E'\nimport time\ntime.sleep(90)\nE"})
 for name, command in SLEEPS.items():
     said = run(command)
     case("PythonSleepTest: refused: %s" % name, "limit is 60 s" in reason(said[1]), str(said))
 case("PythonSleepTest: refused in PowerShell", "limit is 60 s" in reason(run(SLEEPS["python -c"], "PowerShell")[1]))
-text = reason(run(SLEEPS["a counted loop"])[1])
-case("PythonSleepTest: the rounds of the loop count", "up to 200 s of sleep" in text, text)
+for name, command in {"a here-string piped in": "@'\nimport time\ntime.sleep(90)\n'@ | python -I -",
+                      "a here-string in a variable": "$code = @\"\nimport time\ntime.sleep(90)\n\"@\n$code | & 'C:\\x\\python.exe' -"}.items():
+    said = run(command, "PowerShell")
+    case("PythonSleepTest: refused in PowerShell: %s" % name, "limit is 60 s" in reason(said[1]), str(said))
+for name, seconds in {"a counted loop": 200, "a counter": 600, "a counter that goes down": 300, "a counter that is true": 300, "a counter written out": 600,
+                      "a counter that breaks": 150, "itertools.count": 155, "a comprehension": 600, "node and a while with a counter": 300,
+                      "node and a counter that goes down": 300, "node and a do loop": 150, "node and a counter that breaks": 305,
+                      "node and minutes as a product": 300, "node and a deadline that breaks": 90}.items():
+    text = reason(run(SLEEPS[name])[1])
+    case("PythonSleepTest: the rounds of the loop count: %s" % name, "up to %d s of sleep" % seconds in text, text)
+LOOK = "fs.existsSync(\"a.exit\")"
+for name, command in {
+        "a file in the condition": PY % "while not os.path.exists('a.exit'): time.sleep(2)",
+        "a file and a break": PY % "while True:\n    if os.path.isfile('a.exit'):\n        os.system('make'); break\n    time.sleep(2)",
+        "an else": PY % "while 1:\n    if os.path.exists('a'): print(open('a').read()); break\n    else: time.sleep(5)",
+        "pathlib": PY % "from pathlib import Path\nwhile not Path('a').exists():\n    print('.', end='', flush=True)\n    time.sleep(5)",
+        "a counter that ends nothing": PY % "n = 0\nwhile not os.path.exists('a'):\n    time.sleep(5)\n    n += 1",
+        "a look kept in a name": PY % "done = False\nwhile not done:\n    time.sleep(5)\n    done = os.path.exists('a')",
+        "a look in a function": PY % "def done(): return os.path.exists('a')\nwhile not done(): time.sleep(5)",
+        "the number of files": PY % "import glob\nwhile len(glob.glob('*.exit')) < 3: time.sleep(5)",
+        "the text of a log": PY % "while 'end' not in open('a.log').read(): time.sleep(5)",
+        "a try": PY % "while True:\n    try:\n        print(open('a').read()); break\n    except OSError: time.sleep(5)",
+        "nothing but sleep": PY % "while True: time.sleep(5)", "in a function": PY % "def wait():\n    while not os.path.exists('a'): time.sleep(5)\n    return 1\nwait()",
+        "node and a file in the condition": MODULE + "'while (!%s) { %s }'" % (LOOK, PAUSE % 5000),
+        "node and a file and a break": MODULE + "'while (true) { if (%s) { console.log(1); break } %s }'" % (LOOK, PAUSE % 5000),
+        "node and a do loop": MODULE + "'const nap = ms => new Promise(r => setTimeout(r, ms)); do { await nap(5000) } while (!%s)'" % LOOK,
+        "node and nothing but sleep": MODULE + "'for (;;) %s;'" % PAUSE % 5000}.items():
+    text = reason(run(command)[1])
+    case("PythonSleepTest: refused, a loop with no end that only sleeps and looks: %s" % name, "a loop with a sleep and no bound" in text, text)
+TAP = "import subprocess\nfor i in range(%d):\n    subprocess.run(['adb', 'shell', 'input tap 1 1']); time.sleep(8)"
+JS_TAP = MODULE + "'import { execSync } from \"child_process\"; for (let i = 0; i < %d; i++) { execSync(\"adb shell input tap 1 1\"); %s }'"
+for name, command in {
+        "adb in a list": PY % TAP % 10, "adb by its path": PY % (TAP % 10).replace("'adb'", "r'C:\\sdk\\adb.exe'"), "a function named adb": PY % "for i in range(10): adb('tap'); time.sleep(8)",
+        "node runs adb": JS_TAP % (10, PAUSE % 8000), "a sleep of the shell beside it": PY % "os.system('adb devices')" + "\nsleep 80",
+        "adb from outside": "\"$ADB\" shell input tap 1 1; sleep 80"}.items():
+    said = [run(command, agent="phone " + name) for _ in range(3)]
+    case("PythonSleepTest: 80 s beside adb pass, and are no poll: %s" % name, said == [(0, "")] * 3, str(said))
+for name, command in {"python": PY % TAP % 16, "node": JS_TAP % (16, PAUSE % 8000)}.items():
+    case("PythonSleepTest: 128 s beside adb are refused: %s" % name, "limit is 120 s" in reason(run(command)[1]))
+for name, command in {"a comment": PY % "time.sleep(80)  # adb", "the name of a file": PY % "print(open('adb.log').read())\ntime.sleep(80)",
+                      "node and a comment": MODULE + "'%s /* adb */'" % PAUSE % 80000}.items():
+    case("PythonSleepTest: a text that only names adb keeps the 60 s: %s" % name, "limit is 60 s" in reason(run(command)[1]))
 for name, command in {
         "a short sleep": PY % "time.sleep(20)", "three tries": PY % "for k in range(3):\n    try: print(1); break\n    except OSError: time.sleep(4)",
         "a script file": "python wait.py 900; node wait.js", "a file that is written": "cat > w.py <<'EOF'\nimport time\ntime.sleep(900)\nEOF",
         "a text in the code": PY % "s = open('a.py').read()\nprint(s.replace('time.sleep(5)', 'time.sleep(900)'))  # time.sleep(900)",
         "a number nobody can read": PY % "n = int(open('a').read())\ntime.sleep(n)", "a number that changes": PY % "n = 90\nn /= 9\ntime.sleep(n)",
-        "a loop nobody can read is one round": PY % "for p in open('a'):\n    time.sleep(20)\nwhile not os.path.exists('a'): time.sleep(20)",
+        "a loop nobody can read is one round": PY % "for p in open('a'):\n    time.sleep(20)",
+        "a loop that works until a file is there": PY % "while not os.path.exists('a'):\n    os.system('make a')\n    time.sleep(20)",
+        "a try that works": PY % "while True:\n    try: load(open('a')); break\n    except OSError: time.sleep(20)",
+        "a loop until a process ends": PY % "import subprocess\np = subprocess.Popen(['make'])\nwhile p.poll() is None: time.sleep(20)",
+        "a file and a clock nobody can read": PY % "import datetime\nend = limit()\nwhile not os.path.exists('a') and datetime.datetime.now() < end: time.sleep(5)",
+        "the age of a file": PY % "while time.time() - os.path.getmtime('a') < 40: time.sleep(5)",
+        "a file and a near deadline": PY % "t = time.time()\nwhile not os.path.exists('a') and time.time() - t < 30: time.sleep(5)",
+        "a timeout around a loop with no end": "timeout 50 " + PY % "while not os.path.exists('a'): time.sleep(5)",
+        "a counter of few rounds before a far deadline": PY % "end = time.time() + 900; i = 0\nwhile i < 5 and time.time() < end: time.sleep(10); i += 1",
+        "a loop that ends the program": PY % "import sys\nwhile True:\n    if stopped: sys.exit(0)\n    time.sleep(20)",
+        "a counter of few rounds": PY % "i = 0\nwhile i < 5: time.sleep(10); i += 1",
+        "a counter up to a number nobody can read": PY % "n = int(open('a').read()); i = 0\nwhile i < n: time.sleep(20); i += 1",
+        "a counter nobody can read": PY % "i = start()\nwhile i < 60: time.sleep(20); i += 1",
+        "node: a counter of few rounds before a far deadline": MODULE + "'const end = Date.now() + 900000; for (let i = 0; i < 5 && Date.now() < end; i++) { %s }'" % PAUSE % 10000,
+        "node: a counter of few rounds": MODULE + "'let i = 0; while (i < 5) { %s; i++ }'" % PAUSE % 10000,
+        "node: a loop that works until a file is there": MODULE + "'while (!%s) { build(); %s }'" % (LOOK, PAUSE % 5000),
+        "node: a file and a limit nobody can read": MODULE + "'while (!%s && Date.now() < end) { %s }'" % (LOOK, PAUSE % 5000),
         "a function nobody calls": PY % "def wait():\n    time.sleep(900)\nprint(1)",
         "one of two branches": PY % "if os.path.exists('a'): time.sleep(40)\nelse: time.sleep(35)",
         "a module": "python -m http.client <<'EOF'\ntime.sleep(900)\nEOF", "code that is broken": PY % "time.sleep(900) if",
@@ -843,6 +950,8 @@ for name, command in {
     case("PythonSleepTest: passes: %s" % name, said == (0, ""), str(said))
 bare = [run('python -c "import time; time.sleep(20)"; tail -2 a.log', agent="bare") for _ in range(3)]
 case("PythonSleepTest: code that only sleeps is a poll like a sleep", bare[:2] == [(0, "")] * 2 and "third" in reason(bare[2][1]), str(bare))
+said = [run("sleep 10; ls | xargs -r grep -l end", agent="xargs") for _ in range(3)]
+case("PythonSleepTest: a program that xargs starts stays work", said == [(0, "")] * 3, str(said))
 code = [run(PY % "print(sum(range(9)))\nopen('a', 'w').close()\ntime.sleep(20)", agent="code") for _ in range(3)]
 case("PythonSleepTest: code that works between short sleeps is no poll", code == [(0, "")] * 3, str(code))
 
@@ -868,12 +977,34 @@ for name, command in {"deep brackets": "(" * 3000 + "sleep 90", "an open loop": 
 began = time.time()
 case("PowerShell with 5000 open brackets is given up in time", run("a {" * 5000 + " sleep 1", "PowerShell")[0] == 0
      and time.time() - began < 6, "%.1f s" % (time.time() - began))
+KNOT = "import os, time\ndef f0(): return os.path.exists('a')\n" + "".join("def f%d(): return f%d() or f%d()\n" % (k, k - 1, k - 1) for k in range(1, 60))
+for name, command in (("3000 loops of node", "node -e '" + ("let i = 0; while (i < 2) { %s; i++ } " % PAUSE % 50) * 3000 + "'"),
+                      ("functions of python that call each other", "python - <<'E'\n" + KNOT + "while not f59(): time.sleep(1)\nE")):
+    began = time.time()
+    case("%s are given up in time" % name, run(command)[0] == 0 and time.time() - began < 3, "%.1f s" % (time.time() - began))
 for name, command in (("8000 stops in a pipe", "$a|Stop-Job|" * 8000), ("5000 jobs and stops", "$j=Start-Job {a} -Name b\nGet-Job b*|Stop-Job\n" * 5000)):
     began = time.time()
     case("PowerShell with %s is given up in time" % name, run(command + "Start-Sleep 1", "PowerShell")[0] == 0 and time.time() - began < 3,
          "%.1f s" % (time.time() - began))
 
-# Speed: the hook's own work on a long command, without the start of Python.
+# Speed: a call with nothing to read ends before the imports are paid; the hook's own work on a long command.
+def loads(command, settings):
+    """Whether the hook imported json for a call of a subagent."""
+    data = {"agent_id": "speed", "tool_name": "Bash", "tool_input": {"command": command, "description": "Read the already-built index"}}
+    p = subprocess.run([sys.executable, "-X", "importtime", HOOK], input=json.dumps(data).encode(), capture_output=True, timeout=30,
+                       env=dict(os.environ, GUARD_WAIT_LOG=LOG, GUARD_WAIT_STATE_DIR=STATE, GUARD_WAIT_SETTINGS=settings))
+    assert b"import time" in p.stderr and not p.stdout, p
+    return b" json\r" in p.stderr or b" json\n" in p.stderr
+
+
+odd = os.path.join(TMP, "odd.json")
+with open(odd, "w", encoding="utf-8") as handle:
+    handle.write('{"programs": [{"name": "h[ao]ld.py"}]}')
+for name, command, settings, loaded in (
+        ("no settings", "git status --short; ls -la src", missing, False), ("settings", "git status --short; ls -la src", SETTINGS, False),
+        ("a sleep", "sleep 1", missing, True), ("a wait program with a pattern", "bash job-hold.sh", SETTINGS, True),
+        ("a pattern with a set in it", "python hold.py", odd, True), ("a read with a limit", "read -t 5 x", missing, True)):
+    case("the call is %s: %s" % ("read" if loaded else "let through before the imports", name), loads(command, settings) == loaded)
 if os.path.isfile(HOOK):
     spec = importlib.util.spec_from_file_location("guard_wait", HOOK)
     guard = importlib.util.module_from_spec(spec)
