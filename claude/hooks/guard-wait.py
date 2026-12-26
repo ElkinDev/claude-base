@@ -38,10 +38,12 @@ reads it, and a cmdlet that does not only look is work.
 A count that cannot be read (a glob, `$(cat list)`, `while read`) is taken as one round, so a pause between two
 downloads passes.
 Python and node code that the call itself holds (python -c, node -e, a heredoc, a text piped in) is read for its sleeps:
-time.sleep and asyncio.sleep, and an awaited promise around setTimeout, each with a number that can be read, as often as the
-loops around it go: a range, a counter that the loop moves, a clock. A loop that has no count and no clock and does nothing
-but sleep, print and look for a file has no bound, as in the shell; any other loop that cannot be read is one round, since it
-may work. Code that runs adb has the PHONE_LIMIT. A script file is not read.
+time.sleep and asyncio.sleep, and an awaited promise around setTimeout, each with a number that can be read. Such code is
+refused only on a proof that it waits: sleeps one after another whose seconds and rounds can be read (a range, a list
+written out, a counter that the loop moves, a clock) and pass the limit, or a while, or a for (;;), with no count and no
+clock that does nothing but sleep, print and look for a file. Whatever cannot be told counts for less: jobs side by side
+(gather, tasks, threads, a pool, Promise.all, an async callback) are the longest one, never their sum, and any other loop is
+one round of its longest sleep. Code that runs adb has the PHONE_LIMIT. A script file is not read.
 
 A program that waits for a file or a clock is a script like any other until guard-wait.json, beside this file, names it
 (GUARD_WAIT_SETTINGS moves the file). With no such file nothing changes. One entry for each program:
@@ -50,8 +52,8 @@ A program that waits for a file or a clock is a script like any other until guar
 `name` is the script's file name, * and ? allowed. `until` is the option that holds the clock at which the wait ends, and
 `clock` its strptime form (%H:%M when it is left out); `seconds` is the option that holds seconds. The wait is the time to
 that clock, and `$(date -d '+4 min' +%Y%m%d%H%M)` is read too. With neither option in the call, a clock among the arguments
-is the end, in the form of the entry or as HH:MM: `wait-file.py a.exit 14:30`. An end that cannot be read counts as one of
-the two waits.
+is the end, in the form of the entry or as HH:MM: `wait-file.py a.exit 14:30`; of several, the last one. An end that cannot
+be read counts as one of the two waits.
 A refusal names a settings file that cannot be read.
 
 Settings and log. GUARD_WAIT_OFF=1 turns the hook off for a session started with it. One line per refusal goes to
@@ -105,7 +107,7 @@ MARKER, MARKER_CEILING = re.compile(r"(?:^|[\\/])wait-marker\.(?:sh|ps1)$", re.I
 MAX_STEPS = 20000  # nodes read before the hook gives up and lets the call pass
 
 PYTHON, NODE = re.compile(r"(?:python|pypy)[\d.]*w?|py"), re.compile(r"node(?:js)?|bun|deno")
-OUTSIDE = (("node", "node"), ("adb", "adb"), ("py", "python"))  # what "$PY" runs when the call does not set it
+OUTSIDE = (("node", "node"), ("adb", "adb"), ("python|(?<![a-z])py(?![a-z])", "python"))  # "$PY", when the call does not set it
 RUNNERS = {"uv", "poetry", "pipenv", "pdm", "hatch", "rye"}  # uv run wait.py
 RUNNER_VALUES = re.compile(r"--(?:with[\w-]*|python|extra|group|package|project|directory|env-file|index[\w-]*)|-[pCP]")
 XARGS_VALUES = re.compile(r"-[InPLdsaE]")  # the flags whose value is the next word
@@ -555,7 +557,7 @@ class Reader:
     """The seconds a command can wait, with what it learns on the way: variables, functions, jobs, adb and work."""
 
     def __init__(self, waits=()):
-        self.waits, self.reached = waits, 0  # the wait programs, and the seconds to the last clock one of them waits for
+        self.waits, self.reached = waits, 0  # the wait programs, and the seconds to the last end that one of them waits for
         self.values, self.functions = {}, {}
         self.jobs = []  # (the seconds, what has no end, its names) of each background job that no `wait` gathered yet
         self.last, self.started = "", 0  # the name of the last job, which is what $! holds, and how many there were
@@ -841,7 +843,7 @@ class Reader:
         name = re.split(r"[\\/]", name)[-1].lower()
         name = name[:-4] if name.endswith(".exe") else name
         if name.startswith("$"):
-            name = next((program for part, program in OUTSIDE if part in name), name)
+            name = next((program for part, program in OUTSIDE if re.search(part, name)), name)
         script = next((i for i, part in enumerate(arguments) if not part.startswith("-")), None)
         checks = r"-(?!login)[a-z]*n[a-z]*" if name in SHELLS else "-c|--check" if NODE.fullmatch(name) else r"(?!)"
         if any(re.fullmatch(checks, part) for part in arguments[:script]):  # bash -n: the script is read, not run
@@ -966,16 +968,21 @@ class Reader:
             if flag == known.get("until"):
                 ends.append(self.clock(value, form))
             elif flag == known.get("seconds"):
-                ends.append(self.duration(value) or self.number(value))
-        if not ends:  # none of its options: the last clock among the arguments, each read on from the one before it
-            found = [self.clock(part, way, True) for part in arguments for way in {form: 0, "%H:%M": 0}]
-            ends = [sum([end for end in found if end]) or None]
-        return min([end for end in ends if end is not None], default=1)
+                asked = self.duration(value) or self.number(value)
+                ends.append(None if asked is None else self.reached + asked)
+        if ends:
+            end = min([end for end in ends if end is not None], default=None)
+        else:  # none of its options: the last clock among the arguments
+            end = max([self.clock(part, way, True) or 0 for part in arguments for way in (form, "%H:%M")], default=0) or None
+        if end is None:
+            return 1
+        further, self.reached = max(0, end - self.reached), max(end, self.reached)
+        return further
 
     def clock(self, text, form, exact=False):
-        """The seconds to a clock, 202701311530 or $(date -d '+4 min' +%Y%m%d%H%M), or None when it cannot be read. What
-        an earlier wait of the call for a written clock took is not counted again. `exact`: a number that only happens to fit
-        the form, a day or a job, is no clock."""
+        """The seconds from the start of the call to a clock, 202701311530 or $(date -d '+4 min' +%Y%m%d%H%M), which counts from
+        the end of the waits before it, or None when it cannot be read. `exact`: a number that only happens to fit the form, a
+        day or a job, is no clock."""
         now, moved = time.time(), 0
         date = re.fullmatch(r"\$\(\s*date\b([^()]*)\)", text.strip())
         if date:
@@ -994,12 +1001,7 @@ class Reader:
             return None
         if said.tm_year == 1900 and moment < now - 43200:  # an hour with no date: the next time the clock shows it
             moment += 86400
-        left = max(0, moment - now)
-        if date:
-            self.reached += left
-            return left
-        further, self.reached = max(0, left - self.reached), max(left, self.reached)
-        return further
+        return max(0, moment - now) + (self.reached if date else 0)
 
     @staticmethod
     def duration(text):
@@ -1310,7 +1312,7 @@ PS_LOOKS = re.compile(  # the cmdlets and aliases that change nothing; the rest 
 def launched(name, arguments, stdin):
     """(the script, its arguments, the code) that a command starts. The script is "" when python, node or a shell gets a
     module, or its code in the call itself: python -c, node -e, a heredoc."""
-    if not (PYTHON.fullmatch(name) or NODE.fullmatch(name) or name in SHELLS or name.startswith("$")):
+    if not (PYTHON.fullmatch(name) or NODE.fullmatch(name) or name in SHELLS):
         return name, arguments, ""
     inline = r"-[pe]{1,2}|--eval|--print" if NODE.fullmatch(name) else r"-[A-Za-z]*c"
     i = 0
@@ -1329,16 +1331,29 @@ FILE_LOOKS = {"exists", "lexists", "isfile", "is_file", "isdir", "is_dir", "gets
               "listdir", "scandir", "iterdir", "open", "read_text", "read_bytes"}
 QUIET = FILE_LOOKS | {"sleep", "print", "len", "str", "int", "float", "bool", "list", "set", "sorted", "any", "all", "sum", "max", "min",
                       "Path", "join", "read", "readline", "readlines", "splitlines", "split", "strip", "lower", "startswith", "endswith",
-                      "time", "monotonic", "perf_counter", "strftime", "format", "flush", "exit", "_exit", "quit"}
+                      "strftime", "format", "flush", "exit", "_exit", "quit"}
+
+
+LIMITER = re.compile(  # code that ends a loop from outside: there a loop with no bound of its own is no proof
+    r"\bwait_for\(|\btimeout(?:_at)?\(|\b(?:move_on|fail)_a(?:fter|t)\(|\bTimer\(|\balarm\(|\bPromise\.(?:race|any)\b"
+    r"|\bsetTimeout\s*\(\s*(?:\w+|\([^()]*\))\s*=>[^,;]{0,80}\bexit\b")
+
+
+def looped(parts, rounds, clock=None, endless=False):
+    """The seconds of a loop from the sleeps of one round: by its rounds or its clock, the smaller one when it has both. With
+    neither it is endless on a proof, and one round of its longest sleep when nobody can tell."""
+    each = sum(parts)
+    known = [end for end in (clock, None if rounds is None else rounds and each * rounds) if end is not None]
+    return min(known, default=ENDLESS if endless else max(parts)) if each else 0
 
 
 def python_sleeps(code, spend):
-    """(the seconds that a Python text can sleep, whether it does nothing else, whether it runs adb): each sleep with a
-    number that can be read, as often as the loops around it go. A function counts where it is called. Code that is broken
-    sleeps 0 s."""
+    """(the seconds that a Python text proves to sleep, whether it does nothing else, whether it runs adb). A function counts
+    where it is called. Code that is broken sleeps 0 s."""
     import ast  # only for a call that holds such code
     import warnings
-    values, functions = {}, {}
+    values, functions, jobs = {}, {}, []  # jobs: the seconds of each one that runs beside the rest and that no await has taken
+    limited, daemon = LIMITER.search(code), "daemon" in code
 
     def called(node):
         return getattr(node.func, "attr", getattr(node.func, "id", "")) if isinstance(node, ast.Call) else ""
@@ -1362,10 +1377,10 @@ def python_sleeps(code, spend):
     def rounds(items):
         if called(items) == "range" and items.args:
             numbers = [number(part) for part in items.args]
-            return len(range(*numbers)) if all(type(part) is int for part in numbers) else 1
+            return len(range(*numbers)) if all(type(part) is int for part in numbers) else None
         if called(items) in ("enumerate", "reversed", "list", "tqdm") and items.args:
             return rounds(items.args[0])
-        return len(items.elts) if isinstance(items, (ast.Tuple, ast.List, ast.Set)) else 1
+        return len(items.elts) if isinstance(items, (ast.Tuple, ast.List, ast.Set)) else None
 
     def leaves(node):
         """Whether a statement ends the loop around it."""
@@ -1415,9 +1430,9 @@ def python_sleeps(code, spend):
         if isinstance(node, ast.Call):
             name = called(node)
             if name in functions:
-                body = functions.pop(name)
-                found.update(*[calls(part) for part in body])
-                functions[name] = body
+                held = functions.pop(name)
+                found.update(*[calls(part) for part in held.body])
+                functions[name] = held
             else:
                 found.add(name)
         elif isinstance(node, ast.If):
@@ -1427,28 +1442,32 @@ def python_sleeps(code, spend):
     def endless(loop):
         """Whether a while loop with no count and no clock only waits: it sleeps, prints and looks for a file, or does not
         even look. A comparison of sizes that is not one of a file may be a bound nobody can read."""
-        for test, _ in exits(loop):
-            for node in ast.walk(test):
-                if isinstance(node, ast.Compare) and isinstance(node.ops[0], (ast.Lt, ast.LtE, ast.Gt, ast.GtE)):
-                    parts = list(ast.walk(node))
-                    if any(clock(part) for part in parts) or not any(called(part) in FILE_LOOKS for part in parts):
-                        return False
-        held = calls(loop)
-        return held <= QUIET and (bool(held & FILE_LOOKS) or bool(isinstance(loop.test, ast.Constant) and loop.test.value)
-                                  and not any(map(leaves, ast.walk(loop))))
+        sizes = [node for test, _ in exits(loop) for node in ast.walk(test) if isinstance(node, ast.Compare)
+                 and isinstance(node.ops[0], (ast.Lt, ast.LtE, ast.Gt, ast.GtE))]
+        held, forever = calls(loop), isinstance(loop.test, ast.Constant) and loop.test.value and not any(map(leaves, ast.walk(loop)))
+        return held <= QUIET and all([calls(node) & FILE_LOOKS for node in sizes]) and bool(held & FILE_LOOKS or forever)
 
-    def times(each, count):
-        return each * count if each and count else 0
+    def body(name):
+        """The seconds of a function in turn. A job with no end that it leaves behind may be stopped: no proof."""
+        mark, held = len(jobs), functions.pop(name)  # a function that calls itself is read once
+        seconds, functions[name] = wait(held.body), held
+        jobs[mark:] = [job for job in jobs[mark:] if job < ENDLESS]
+        return seconds
 
     def wait(node):
         spend()
         if isinstance(node, list):
             return sum([wait(part) for part in node])
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            functions[node.name] = node.body
+            functions[node.name] = node
             return 0
-        if isinstance(node, ast.Lambda):
+        if isinstance(node, ast.Lambda) or isinstance(node, ast.Name) and node.id in functions:  # handed to a thread or a pool
+            jobs.append(0 if daemon else wait(node.body) if isinstance(node, ast.Lambda) else body(node.id))
             return 0
+        if isinstance(node, ast.Await):  # all that one await starts takes as long as its longest job
+            mark, seconds = len(jobs), wait(node.value)
+            seconds, jobs[mark:] = seconds + max(jobs[mark:], default=0), []
+            return seconds
         if isinstance(node, (ast.If, ast.IfExp)):
             return wait(node.test) + max(wait(node.body), wait(node.orelse))
         if isinstance(node, ast.Try):
@@ -1457,26 +1476,26 @@ def python_sleeps(code, spend):
             values[node.target.id] = number(node.iter.args[0]) if node.iter.args else 0
             return wait(ast.While(ast.Constant(True), node.body + [ast.AugAssign(node.target, ast.Add(), ast.Constant(1))], []))
         if isinstance(node, (ast.For, ast.AsyncFor)):
-            return wait(node.iter) + times(wait(node.body), rounds(node.iter)) + wait(node.orelse)
+            return wait(node.iter) + looped([wait(part) for part in node.body], rounds(node.iter)) + wait(node.orelse)
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
-            return times(wait(node.elt) + sum([wait(part.ifs) for part in node.generators]),
-                         math.prod([rounds(part.iter) for part in node.generators]))
+            each = wait(node.elt) + sum([wait(part.ifs) for part in node.generators])
+            return looped([each], math.prod([rounds(part.iter) or 1 for part in node.generators]))
         if isinstance(node, ast.While):
-            limit, count, never = bound(node), counter(node), endless(node)
-            each = wait(node.test) + wait(node.body)
-            known = [end for end in (limit, None if count is None else times(each, count)) if end is not None]
-            return (min(known, default=ENDLESS if never else each) if each else 0) + wait(node.orelse)
-        total = sum([wait(part) for part in ast.iter_child_nodes(node)])
+            ends = counter(node), bound(node), not limited and endless(node)
+            return looped([wait(part) for part in [node.test] + node.body], *ends) + wait(node.orelse)
+        name = getattr(getattr(node, "func", None), "id", None)
+        total = sum([wait(part) for part in (node.args + node.keywords if name in functions else ast.iter_child_nodes(node))])
         if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
             values[node.targets[0].id] = number(node.value)
         elif isinstance(node, (ast.AugAssign, ast.NamedExpr)) and isinstance(node.target, ast.Name):
             values.pop(node.target.id, None)
-        elif called(node) == "sleep" and node.args:
-            total += max(0, number(node.args[0]) or 0)
-        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in functions:
-            body = functions.pop(node.func.id)  # a function that calls itself is read once
-            total += wait(body)
-            functions[node.func.id] = body
+        elif isinstance(node, ast.Call):
+            if called(node) == "sleep" and node.args:
+                job, seconds = "asyncio" in code and ast.unparse(node.func) != "time.sleep", max(0, number(node.args[0]) or 0)
+            else:
+                job, seconds = isinstance(functions.get(name), ast.AsyncFunctionDef), body(name) if name in functions else 0
+            total += 0 if job else seconds
+            jobs.append(seconds if job else 0)
         return total
 
     def phone(node):
@@ -1488,7 +1507,7 @@ def python_sleeps(code, spend):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             tree = ast.parse(code)
-        return wait(tree.body), all(isinstance(node, (ast.Import, ast.ImportFrom)) or called(getattr(node, "value", node)) in (
+        return max([wait(tree.body)] + jobs), all(isinstance(node, (ast.Import, ast.ImportFrom)) or called(getattr(node, "value", node)) in (
             "sleep", "print") for node in tree.body), bool(ADB.search(code)) and any(map(phone, ast.walk(tree)))
     except (SyntaxError, ValueError, OverflowError, RecursionError, MemoryError):
         return 0, False, False
@@ -1501,8 +1520,9 @@ JS_TIMER = (r"new\s+Promise\s*\((?:[^()]|\([^()]*\)){0,200}?\bsetTimeout\s*\((?:
             r"(?P<%%s>%s|\w+)\s*\)" % JS_NUMBER)
 JS_NAP = (r"(?:\b(?:const|let|var)\s+(?P<name>\w+)\s*=\s*(?:async\s*)?\(?\s*(?P<given>\w+)\s*\)?\s*=>"  # sleep = ms =>
           r"|\bfunction\s+(?P<name2>\w+)\s*\(\s*(?P<given2>\w+)\s*\))[\s{]*(?:return\s+)?" + JS_TIMER % "time")
-JS_NEXT = (r"\b(?P<loop>for|while)\s*\(|\b(?P<do>do)\s*\{|\bawait\s+(?:%s|(?P<name>\w+)\s*\(\s*(?P<nap>%s)\s*[,)])"
-           % (JS_TIMER % "timer", JS_NUMBER))
+JS_NEXT = (r"\b(?P<loop>for|while)\s*\(|\b(?P<do>do)\s*\{|\b(?P<job>async)\b|\bawait\s+(?:(?P<all>(?:Promise\.all\w*\s*)?\()|%s)"
+           r"|\b(?P<awaited>await\s+)?\b(?P<name>\w+)\s*\(\s*(?P<nap>%s)\s*[,)]" % (JS_TIMER % "timer", JS_NUMBER))
+JS_LIST = re.compile(r"[^;]*?\b(?:of|in)\b\s*(?:\[([^()\[\]{}.]*)\]\s*|[^;]*)")  # the head of a loop over a list, written out or not
 JS_CLOCK = r"\b(?:Date|performance)\.now\(\)"
 JS_COMPARE = r"(?:\+\+|--)?\b(?P<one>\w+)(?:\+\+|--)?\s*(?P<sign><=|>=|[!=]==?|<|(?<!=)>)\s*(?:\+\+|--)?(?P<other>\w+)"
 JS_LEAVES = r"\b(?:break|return|throw|exit)\b"
@@ -1512,8 +1532,8 @@ JS_QUIET = JS_LOOKS | {"log", "error", "write", "includes", "startsWith", "endsW
 
 
 def node_sleeps(code, spend):
-    """(the seconds that a node text can wait on setTimeout as a promise, False, whether it runs adb): await new Promise(r =>
-    setTimeout(r, 5000)), or an await of a function that wraps it, as often as the loops around it go."""
+    """(the seconds that a node text proves to wait on setTimeout as a promise, False, whether it runs adb): await new
+    Promise(r => setTimeout(r, 5000)), or an await of a function that wraps it."""
     import bisect
     text = re.sub(JS_DATA, '""', code)
     ends, naps, following = pairs(text), {"setTimeout"}, re.compile(JS_NEXT)
@@ -1524,6 +1544,7 @@ def node_sleeps(code, spend):
     def value(number):
         return math.prod([float(part) for part in number.replace("_", "").split("*")]) if re.fullmatch(JS_NUMBER, number) else 0
 
+    jobs, limited = [], LIMITER.search(text)  # as in python_sleeps
     given = {}  # (the name, whether it is a deadline): the places where it gets a number, and the number
     for found in re.finditer(r"(?<![\w.])(\w+)\s*=\s*(%s\s*\+\s*)?(%s)\s*(?=[;,\n)]|$)" % (JS_CLOCK, JS_NUMBER), text):
         given.setdefault((found.group(1), bool(found.group(2))), []).append((found.start(), value(found.group(3))))
@@ -1538,7 +1559,9 @@ def node_sleeps(code, spend):
 
     def limits(head, body, place):
         """(the rounds by a counter, the seconds by a clock, whether it only waits for a file), None for what is not read."""
-        parts = head.split(";")
+        listed, parts = JS_LIST.fullmatch(head), head.split(";")
+        if listed:
+            return None if listed.group(1) is None else len(re.findall(r"[^,\s][^,]*", listed.group(1))), None, False
         test, moved = (parts[1], parts[2] + ";" + body) if len(parts) == 3 else (head, head + ";" + body)
         moved = re.sub(r"\b(\w+)\s*=\s*\1\s*([+-])\s*(?=\d)", r"\1 \2= ", moved)
         rounds, seconds = [], []
@@ -1560,43 +1583,57 @@ def node_sleeps(code, spend):
         held = re.sub(JS_TIMER % "timer", "", test + ";" + body)
         called = set(re.findall(r"([\w$]+)\s*\(", held)) - naps
         sizes = re.search(r"(?<!=)[<>]", re.sub(r"\.(?:length|size)\s*[<>]=?\s*\d+", "", held))
-        idle = not sizes and called <= JS_QUIET and (bool(called & JS_LOOKS) or bool(
+        idle = not limited and not sizes and called <= JS_QUIET and (bool(called & JS_LOOKS) or bool(
             re.fullmatch(r"\s*(?:true|1)?\s*", test)) and not re.search(JS_LEAVES, body))
         return min(rounds, default=None), min([part / 1000 for part in seconds if part is not None], default=None), idle
 
-    def wait(i, stop):
-        total = 0
+    def close(i, stop):
+        """Where the statement or the function that starts at i ends: behind its block, or at the next mark."""
+        while i < stop and text[i] not in ",;)]}":
+            i, block = ends.get(i, i) + 1, text[i] == "{"
+            if block:
+                break
+        return min(i, stop)
+
+    def wait(i, stop, gathered=False):
+        """The sleeps of a part in turn. An async function is a job beside it, and so is a nap that Promise.all awaits."""
+        parts = []
         while True:
             spend()
             found = following.search(text, i, stop)
             if not found:
-                return total
-            i = found.end()
-            if not (found.group("loop") or found.group("do")):
-                if found.group("timer") or found.group("name") in naps:
-                    total += value(found.group("timer") or found.group("nap")) / 1000
-                continue
-            last = ends.get(i - 1, stop)
-            if found.group("do"):
-                start, end = i, last
-                test = re.compile(r"\s*while\s*\(").match(text, end + 1)
-                last = ends.get(test.end() - 1, stop) if test else end
-                head, after = text[test.end():last] if test else "", last + 1
-            else:
-                start = re.compile(r"\s*").match(text, last + 1).end()
-                end = ends.get(start, stop) if text.startswith("{", start) else text.find(";", start, stop)
-                head, end = text[i:last], stop if end < 0 else end
-                after = end
-            each = wait(start, end)
-            if each:
-                rounds, seconds, idle = limits(head, text[start:end], start)
-                known = [end for end in (seconds, None if rounds is None else each * rounds) if end is not None]
-                each = min(known, default=ENDLESS if idle else each)
-            total, i = total + each, max(i, after)
+                return parts
+            i = last = found.end()
+            if found.group("job"):
+                last = close(i, stop)
+                jobs.append(sum(wait(i, last)))
+            elif found.group("all"):  # all that one await starts takes as long as its longest job
+                mark, last = len(jobs), ends.get(i - 1, stop)
+                parts.append(sum(wait(i, last, True)) + max(jobs[mark:], default=0))
+                del jobs[mark:]
+            elif found.group("loop") or found.group("do"):
+                last = ends.get(i - 1, stop)
+                start, head = re.compile(r"\s*").match(text, last + 1).end(), text[i:last]
+                end = close(start, stop)
+                if found.group("do"):  # its head stands behind it
+                    start, end = i, last
+                    test = re.compile(r"\s*while\s*\(").match(text, end + 1)
+                    last = ends.get(test.end() - 1, stop) if test else end
+                    head = text[test.end():last] if test else ""
+                each, last = wait(start, end), max(last, end)
+                if any(each):
+                    parts.append(looped(each, *limits(head, text[start:end], start)))
+            elif found.group("timer") or found.group("name") in naps:
+                seconds = value(found.group("timer") or found.group("nap")) / 1000
+                if found.group("timer") or found.group("awaited"):
+                    parts.append(seconds)
+                elif gathered:
+                    jobs.append(seconds)
+            i = max(i, last)
 
     phone = bool(ADB.search(code)) and (bool(ADB.search(text)) or any(
         ADB.search(found.group()) for found in re.finditer(JS_DATA, code) if found.group()[0] != "/"))
-    return wait(0, len(text)), False, phone
+    return max([sum(wait(0, len(text)))] + jobs), False, phone  # node ends when its last job does
 
 
 def read(command, tool, waits=()):

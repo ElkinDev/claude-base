@@ -734,7 +734,9 @@ for name, command in {
         "read, not run": "cat tools/wait-file.py; grep -n until wait-file.py; echo " + far, "compiled": "python -m py_compile tools/wait-file.py",
         "its help": "python tools/wait-file.py --help", "a clock that has passed": near % until(-90),
         "an hour that has passed": "python wait-hour.py --at " + until(-120, "%H:%M"),
-        "a name in a text": "cat > next.txt <<'EOF'\n%s\nEOF" % far, "another program": far.replace("wait-file", "run-file")}.items():
+        "a name in a text": "cat > next.txt <<'EOF'\n%s\nEOF" % far, "another program": far.replace("wait-file", "run-file"),
+        "a program from outside that nobody knows": "$RUN wait-file.py --until " + until(600), "a copy": "$CP wait-file.py b/",
+        "a copy whose variable ends in py": "$COPY wait-file.py b/", "an editor": "$EDITOR wait-file.py", "its tests": "$PYTEST wait-file.py"}.items():
     said = [waits(command, agent="no wait " + name) for _ in range(3)]
     case("WaitProgramTest: never a wait: %s" % name, said == [(0, "")] * 3, str(said))
 missing, broken = os.path.join(TMP, "none.json"), os.path.join(TMP, "broken.json")
@@ -760,13 +762,15 @@ bare = "python wait-minute.py a.exit %s 99b"
 for name, end in {"HH:MM": until(1800, "%H:%M"), "the clock of the entry": until(1800, "%Y%m%d%H%M"),
                   "a date that moves it": "$(date -d '+9 min' +%H:%M)", "a date in the form of the entry": "\"$(date -d '+9 min' +%Y%m%d%H%M)\"",
                   "a start and an end": "%s %s" % (until(-600, "%H:%M"), until(1800, "%H:%M")),
-                  "a variable": "$T"}.items():
+                  "a variable": "$T", "two clocks of date": "$(date -d '+2 min' +%H:%M) $(date -d '+9 min' +%H:%M)"}.items():
     said = waits("T=$(date -d '+9 min' +%H:%M); " + bare % end)
     case("WaitProgramTest: refused at the first call, a clock with no option: %s" % name, "limit is 240 s" in reason(said[1]), str(said))
 said = waits("bash work-hold.sh a.exit " + until(1800, "%H:%M"))
 case("WaitProgramTest: refused at the first call, a clock where the entry has no option for one", "limit is 240 s" in reason(said[1]), str(said))
 for name, command in {
-        "a near clock": bare % "$(date -d '+2 min' +%H:%M)", "no clock at all": bare % "part-3",
+        "a near clock": bare % "$(date -d '+2 min' +%H:%M)",
+        "two near clocks of date": bare % "\"$(date -d '+2 min' +%H:%M)\" \"$(date -d '+3 min' +%H:%M)\"",
+        "two near clocks, the later one first": bare % "\"$(date -d '+3 min' +%H:%M)\" \"$(date -d '+2 min' +%H:%M)\"", "no clock at all": bare % "part-3",
         "numbers that are no clock": bare % "20261226 1226143015 2099123101 25:61", "a clock that has passed": bare % until(-600, "%H:%M"),
         "an option whose clock cannot be read beside a clock": "python wait-minute.py --until $LATER " + until(1800, "%H:%M")}.items():
     said = [waits(command, agent="no option " + name) for _ in range(3)]
@@ -775,7 +779,7 @@ for name, command in {
 for name, command in {
         "uv run": "uv run wait-file.py --until " + until(600), "uv run with options": "uv run --with x -q python wait-file.py --until " + until(600),
         "xargs": "echo a.exit | xargs -n 1 -I{} python wait-file.py --until %s --all {}" % until(600),
-        "an interpreter from outside": '"$PY" tools/wait-file.py --until ' + until(600), "any program from outside": "$RUN wait-file.py --until " + until(600),
+        "an interpreter from outside": '"$PY" tools/wait-file.py --until ' + until(600),
         "a script that the call pipes into a shell": "cat <<'E' | bash\npython wait-file.py --until %s\nE" % until(600)}.items():
     said = waits(command)
     case("WaitProgramTest: refused: %s" % name, "limit is 240 s" in reason(said[1]), str(said))
@@ -949,6 +953,59 @@ for name, command in {
         "node: a timer that ends the program": "node -e 'setTimeout(() => process.exit(), 90000); go()'"}.items():
     said = run(command)
     case("PythonSleepTest: passes: %s" % name, said == (0, ""), str(said))
+
+# A refusal needs a proof. Jobs side by side last as long as the longest one, a loop nobody can read is one round of its longest sleep.
+ASYNC = PY % "import asyncio\nasync def hit(i, s=0):\n    get(i)\n    await asyncio.sleep(%d)\nasync def main():\n%s\nasyncio.run(main())"
+THREADS = PY % "import threading\nfrom concurrent.futures import ThreadPoolExecutor\ndef hit(i=0):\n    get(i)\n    time.sleep(%d)\n%s"
+JOBS = "const nap = ms => new Promise(r => setTimeout(r, ms)); const jobs = []; "
+NAP = "await nap(%d)"
+for name, command in {
+        "gather over a list": ASYNC % (2, "    await asyncio.gather(*[hit(i) for i in range(50)])"),
+        "gather over a generator": ASYNC % (2, "    await asyncio.gather(*(hit(i) for i in range(50)))"),
+        "tasks in a list": ASYNC % (2, "    ts = [asyncio.create_task(hit(i)) for i in range(50)]\n    for t in ts: await t"),
+        "tasks one by one": ASYNC % (2, "    ts = []\n    for i in range(50): ts.append(asyncio.create_task(hit(i)))\n    await asyncio.wait(ts)"),
+        "three tasks with a name": ASYNC % (30, "    a = asyncio.create_task(hit(1)); b = asyncio.create_task(hit(2)); c = asyncio.create_task(hit(3))\n    await a; await b; await c"),
+        "a group of tasks": ASYNC % (2, "    async with asyncio.TaskGroup() as group:\n        for i in range(50): group.create_task(hit(i))"),
+        "sleeps side by side": PY % "import asyncio\nasync def main(): await asyncio.gather(asyncio.sleep(40), asyncio.sleep(40))\nasyncio.run(main())",
+        "a sleep imported from asyncio": PY % "import asyncio\nfrom asyncio import sleep\nasync def main(): await asyncio.gather(*[sleep(2) for _ in range(50)])\nasyncio.run(main())",
+        "an await inside an await": PY % "import asyncio\nasync def main(): await put(await asyncio.gather(asyncio.sleep(40), asyncio.sleep(30)))\nasyncio.run(main())",
+        "a sign of life beside work": ASYNC % (2, "    async def alive():\n        while True: print('.'); await asyncio.sleep(5)\n    t = asyncio.create_task(alive()); await work(); t.cancel()"),
+        "threads": THREADS % (2, "ts = [threading.Thread(target=hit, args=(i,)) for i in range(50)]\nfor t in ts: t.start()\nfor t in ts: t.join()"),
+        "a pool": THREADS % (2, "with ThreadPoolExecutor(50) as pool: print(list(pool.map(hit, range(50))))"),
+        "a thread that ends the program": PY % "import threading\ndef late(): time.sleep(900); os._exit(1)\nthreading.Thread(target=late, daemon=True).start()\nwork()",
+        "a loop nobody can read, two sleeps": PY % "for p in open('a'):\n    get(p); time.sleep(40)\n    put(p); time.sleep(40)",
+        "a while nobody can read, two sleeps": PY % "while more():\n    get(); time.sleep(40)\n    put(); time.sleep(40)",
+        "a loop with no end under a limit": PY % "import asyncio\nasync def there():\n    while not os.path.exists('a'): await asyncio.sleep(2)\nasyncio.run(asyncio.wait_for(there(), 50))",
+        "node: a list and a look": MODULE + "'%sfor (const f of [\"a\",\"b\",\"c\"]) { console.log(f, fs.existsSync(f)); %s }'" % (JOBS, NAP % 500),
+        "node: the files of a folder": MODULE + "'%sfor (const f of fs.readdirSync(\".\")) { console.log(fs.readFileSync(f).toString()); %s }'" % (JOBS, NAP % 500),
+        "node: the keys of a list": MODULE + "'%sfor (const k in files) { console.log(fs.existsSync(files[k])); %s }'" % (JOBS, NAP % 500),
+        "node: Promise.all with two maps": MODULE + "'%sawait Promise.all([...a.map(async x => { get(x); %s }), ...b.map(async x => { put(x); %s })])'" % (JOBS, NAP % 40000, NAP % 40000),
+        "node: Promise.all over jobs of a loop": MODULE + "'%sfor (let i = 0; i < 50; i++) { jobs.push((async () => { get(i); %s })()); } await Promise.all(jobs)'" % (JOBS, NAP % 2000),
+        "node: Promise.all over arrows with no block": MODULE + "'%sfor (let i = 0; i < 50; i++) { jobs.push(run(async () => %s)); } await Promise.all(jobs)'" % (JOBS, NAP % 2000),
+        "node: a Promise.all inside another": MODULE + "'%sawait Promise.all([await Promise.all([nap(40000), nap(30000)])])'" % JOBS,
+        "node: a function beside a sleep": MODULE + "'%sasync function go() { get(); %s } await Promise.all([go(), nap(30000)])'" % (JOBS, NAP % 40000),
+        "node: forEach with an async body": MODULE + "'%sfor (let i = 0; i < 50; i++) { rows[i].forEach(async cell => { get(cell); %s }) }'" % (JOBS, NAP % 2000),
+        "node: two forEach": MODULE + "'%sa.forEach(async (x) => { get(x); %s }); b.forEach(async function (x) { get(x); %s })'" % (JOBS, NAP % 40000, NAP % 40000),
+        "node: timers nobody awaits": MODULE + "'%sfor (let i = 0; i < 50; i++) { setTimeout(async () => { get(i); %s }, 10); }'" % (JOBS, NAP % 2000),
+        "node: a loop nobody can read, two sleeps": MODULE + "'%sfor (const p of list) { get(p); %s; put(p); %s }'" % (JOBS, NAP % 40000, NAP % 40000),
+        "node: a while nobody can read, two sleeps": MODULE + "'%swhile (more()) { get(); %s; put(); %s }'" % (JOBS, NAP % 40000, NAP % 40000),
+        "node: a loop with no end under a limit": MODULE + "'%sconst there = async () => { while (!%s) %s; }; await Promise.race([there(), nap(50000)]); process.exit()'" % (JOBS, LOOK, NAP % 2000),
+        "node: a loop with no end and a timer that ends the program": MODULE + "'%ssetTimeout(() => process.exit(1), 50000); while (!%s) %s;'" % (JOBS, LOOK, NAP % 2000)}.items():
+    said = run(command)
+    case("PythonSleepTest: no proof of a wait: %s" % name, said == (0, ""), str(said))
+for name, (seconds, command) in {
+        "each job awaited in its turn": (100, ASYNC % (2, "    [await hit(i) for i in range(50)]")),
+        "a sleep that blocks a program of asyncio": (100, ASYNC % (2, "    for i in range(20): time.sleep(5)")),
+        "rounds of jobs side by side": (100, ASYNC % (5, "    for k in range(20): await asyncio.gather(hit(1), hit(2))")),
+        "the longest of three threads": (90, THREADS % (90, "ts = [threading.Thread(target=hit) for _ in range(3)]\nfor t in ts: t.start()\nfor t in ts: t.join()")),
+        "the longest job of a pool": (90, THREADS % (90, "with ThreadPoolExecutor() as pool:\n    for i in range(3): pool.submit(hit, i)")),
+        "a pool and a lambda": (90, THREADS % (1, "with ThreadPoolExecutor() as pool: list(pool.map(lambda i: time.sleep(90), range(3)))")),
+        "node: the length of a list": (90, MODULE + "'%sfor (const f of [\"a\", \"b\", \"c\"]) { get(f); %s }'" % (JOBS, NAP % 30000)),
+        "node: the longest of Promise.all": (90, MODULE + "'%sawait Promise.all([nap(90000), nap(80000)])'" % JOBS),
+        "node: the longest of a map": (90, MODULE + "'%sawait Promise.all([1, 2].map(async n => { get(n); %s })); await nap(10)'" % (JOBS, NAP % 89990)),
+        "node: rounds of Promise.all": (100, MODULE + "'%sfor (let i = 0; i < 20; i++) { await Promise.all(a.map(async x => { get(x); %s })) }'" % (JOBS, NAP % 5000))}.items():
+    text = reason(run(command)[1])
+    case("PythonSleepTest: proved, and counted once: %s" % name, "up to %d s of sleep" % seconds in text, text)
 bare = [run('python -c "import time; time.sleep(20)"; tail -2 a.log', agent="bare") for _ in range(3)]
 case("PythonSleepTest: code that only sleeps is a poll like a sleep", bare[:2] == [(0, "")] * 2 and "third" in reason(bare[2][1]), str(bare))
 said = [run("sleep 10; ls | xargs -r grep -l end", agent="xargs") for _ in range(3)]
