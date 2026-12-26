@@ -767,7 +767,7 @@ said = waits("bash work-hold.sh a.exit " + until(1800, "%H:%M"))
 case("WaitProgramTest: refused at the first call, a clock where the entry has no option for one", "limit is 240 s" in reason(said[1]), str(said))
 for name, command in {
         "a near clock": bare % "$(date -d '+2 min' +%H:%M)", "no clock at all": bare % "part-3",
-        "numbers that are no clock": bare % "20261226 1226143015 2026122614 25:61", "a clock that has passed": bare % until(-600, "%H:%M"),
+        "numbers that are no clock": bare % "20261226 1226143015 2099123101 25:61", "a clock that has passed": bare % until(-600, "%H:%M"),
         "an option whose clock cannot be read beside a clock": "python wait-minute.py --until $LATER " + until(1800, "%H:%M")}.items():
     said = [waits(command, agent="no option " + name) for _ in range(3)]
     case("WaitProgramTest: with no option it is one of the two waits: %s" % name,
@@ -924,6 +924,7 @@ for name, command in {
         "a try that works": PY % "while True:\n    try: load(open('a')); break\n    except OSError: time.sleep(20)",
         "a loop until a process ends": PY % "import subprocess\np = subprocess.Popen(['make'])\nwhile p.poll() is None: time.sleep(20)",
         "a file and a clock nobody can read": PY % "import datetime\nend = limit()\nwhile not os.path.exists('a') and datetime.datetime.now() < end: time.sleep(5)",
+        "a file and a count nobody can read": PY % "n = int(open('n').read()); i = 0\nwhile i < n and not os.path.exists('a'): time.sleep(20); i += 1",
         "the age of a file": PY % "while time.time() - os.path.getmtime('a') < 40: time.sleep(5)",
         "a file and a near deadline": PY % "t = time.time()\nwhile not os.path.exists('a') and time.time() - t < 30: time.sleep(5)",
         "a timeout around a loop with no end": "timeout 50 " + PY % "while not os.path.exists('a'): time.sleep(5)",
