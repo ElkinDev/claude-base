@@ -26,7 +26,9 @@ let its exit code decide; this list covers what a program cannot see.
    whom: "image 3 is only for the face of the man in the hat". A mode with no place for a reference is no reason
    to stop: the face of the take is then held beside the approved picture before anybody accepts it.
 6. **Likeness is measured** against the approved picture, that file and no other, and then looked at. A number
-   alone or an eye alone has passed the wrong person.
+   alone or an eye alone has passed the wrong person: two takes of one character scored the same, 0.52 and 0.51,
+   and the person who knows the character accepted one and refused the other. The number rules a take out, it
+   never lets one in; that person's eye does.
 7. **Water, wind and light run the same way** from scene to scene. Settle it once for the place, then read
    every picture against it.
 
@@ -45,11 +47,15 @@ let its exit code decide; this list covers what a program cannot see.
     last. "The last frame is the second picture" alone ends in a freeze.
 13. **Steps, seconds and distance add up**: a step is about 0.65 m, a person takes 1.2 to 2 a second, and one
     stretch holds one action. Reckon it on the picture, do not guess.
+14. **Short, few numbers, the key acts first.** Over six takes, counted line by line by one reader, the lines that
+    say what stays were obeyed 87 percent, the acts 45, the numbers (a second, a count, a distance) 25. So the act
+    that carries the clip is told in the first sentence, a number stands only where the clip fails without it, and
+    what stays is said once.
 
 ## The order of work
 
-14. One take, the owner's yes for that take, then the next. What is seen in one take is looked for in every
+15. One take, the owner's yes for that take, then the next. What is seen in one take is looked for in every
     text still to go before another one is paid.
-15. Somebody who did not write the text reads picture and text together and says where they do not agree.
-16. A new fault gets its line here, its row in the project's record of lessons and, when a program can see it,
+16. Somebody who did not write the text reads picture and text together and says where they do not agree.
+17. A new fault gets its line here, its row in the project's record of lessons and, when a program can see it,
     its rule in the checker, all on the same day.
