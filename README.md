@@ -25,9 +25,9 @@ claude/                     -> installs into ~/.claude
   claude-account.ps1        optional: switch between several Claude Code accounts (see docs/ACCOUNTS.md)
   claude-account.py         the same switcher for macOS and Linux, run by bin/cca (see docs/ACCOUNTS.md)
   merge-settings.py         helper the switcher uses to merge settings.json without dropping keys
-  skills/                   28 skills (TDD, quality gates, evidence, adversarial review, commit
+  skills/                   29 skills (TDD, quality gates, evidence, adversarial review, commit
                             and PR text, investigation, delegation, handover, ...); the other
-                            five ship as plugins, see plugins/ below. Ten of the 28 are the
+                            five ship as plugins, see plugins/ below. Ten of the 29 are the
                             design skills the designer agent reads (impeccable, taste-skill,
                             soft-skill, redesign-skill, brandkit, emil-design-eng,
                             animation-vocabulary, review-animations, apple-design, ui-ux-pro-max), carried
