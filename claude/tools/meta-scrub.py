@@ -58,7 +58,17 @@ Office document leaves with its core properties cleared. It covers every kind th
         kind, an image in a data URI or a chunk it does not know is refused. No dependency.
   .mp4 .mov .m4a .m4v .webm .mkv  the container and stream tags, the encoder tags, and on H.264 the SEI units
         where x264 writes its name and settings, by an ffmpeg stream copy (no re-encode); a WebM or MKV
-        stream's alpha_mode 1 flag is kept, since it names nothing and a browser needs it. Needs
+        stream's alpha_mode 1 flag is kept, since it names nothing and a browser needs it. Every box of an MP4
+        or MOV and every element of a WebM or MKV is read from its bytes, since ffprobe passes over most of
+        them in silence: XMP, content credentials and other uuid boxes, udta, meta, chapter titles, words in a
+        padding box, behind a zero byte or behind the end of a table, the vendor and the compressor name of
+        every sample entry, dates, bytes after the last box and bytes of the media box that no track plays. A
+        vendor of four zero bytes or spaces is no name. What it does not understand is named as such, never
+        passed. In an MP4 or MOV without H.264 and with its index in front a clear writes zeros over all of it in place
+        where it can, so no packet moves; else it takes the stream copy and blanks what ffmpeg wrote of its own (the
+        vendor FFMP of a .mov). A track of chapter titles or of metadata goes; an attached cover picture stays,
+        cleared as a .jpg or .png is. A colour profile, a file with two different sample entries that needs the
+        stream copy, media in another file and codec settings with words in them are refused. Needs
         ffmpeg and ffprobe on PATH. A name written inside the frames is out of a stream copy's
         reach (ffmpeg's own AAC encoder writes one unless the encode took -flags +bitexact, x265
         writes one unless it took -x265-params info=0): such a file is refused and left as it is.
@@ -108,7 +118,10 @@ clear that would leave a name behind, leaves the original. Exit codes: 0 every f
 over 1; 3 --font-proof refused the copy. Under --check every line goes to stdout; a clear names its
 failures on stderr. A letter the output's code page does not hold is written as its escape (\\u65e5).
 """
+import bisect
+import hashlib
 import json
+import mmap
 import os
 import re
 import shutil
@@ -116,6 +129,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import xml.etree.ElementTree
 import zipfile
 import zlib
@@ -2169,7 +2183,7 @@ def tool(name):
 
 def video_probe(path):
     out = subprocess.run([tool("ffprobe"), "-v", "error", "-show_entries",
-                          "format_tags:stream=index,codec_name:stream_tags", "-of", "json", path],
+                          "format_tags:stream=index,codec_name,id:stream_disposition=attached_pic:stream_tags", "-of", "json", path],
                          capture_output=True, encoding="utf-8", errors="replace", check=True).stdout
     return json.loads(out)
 
@@ -2188,11 +2202,12 @@ def video_notes(path):
     return sorted(found)
 
 
-def video_check(path):
+# the rule of the version before the walk, kept word for word: nothing it stops may ever pass
+def video_check_live(path):
     matroska = os.path.splitext(path)[1].lower() in (".webm", ".mkv")
     if (segment_cut if matroska else movie_cut)(path):
         raise Refused("cut short: its media ends before the file says it does; get the whole file again")
-    probe = video_probe(path)
+    probe = video_probe_once(path)
     # an empty tag names nothing, and a bare "Lavf" is the muxing app Matroska must write, which ffmpeg
     # leaves without its version under bitexact; a versioned one is still named, here and by the notes
     found = ["format " + k for k, v in (probe.get("format", {}).get("tags") or {}).items()
@@ -2207,7 +2222,64 @@ def video_check(path):
                     or (k == "handler_name" and v in VIDEO_PLAIN_HANDLERS)):
                 continue
             found.append("stream %s %s" % (stream.get("index"), k))
-    return found + ["note " + n for n in video_notes(path) if not any(n in f for f in found)]
+    return found + ["note " + n for n in video_notes_once(path) if not any(n in f for f in found)]
+
+
+READ = {}
+
+
+def once(read):
+    """read(path), kept in READ for the time of one check."""
+    def again(path):
+        if (read, path) not in READ:
+            READ[read, path] = read(path)
+        return READ[read, path]
+    return again
+
+
+video_probe_once, video_notes_once = once(video_probe), once(video_notes)
+ONLY_VENDOR = re.compile(r"stream \d+ vendor_id")
+
+
+def video_check(path):
+    """Clean only when the rule of before and the walk both say so. One red of the first is lifted: a vendor_id of a
+    .mov, when it is all the first names and the walk, which reads every byte of every sample entry, names nothing."""
+    READ.clear()  # both read the whole file for its notes: once is enough within one check, never beyond it
+    try:
+        first, second = video_check_live(path), video_check_walk(path)
+    finally:
+        READ.clear()
+    if (first and not second and os.path.splitext(path)[1].lower() == ".mov"
+            and all(ONLY_VENDOR.fullmatch(label) for label in first)):
+        return []
+    return list(dict.fromkeys(second + first))
+
+
+def video_check_walk(path):
+    """What a video names: the tags ffprobe shows, what its boxes or elements hold beside them, and the notes."""
+    matroska = os.path.splitext(path)[1].lower() in (".webm", ".mkv")
+    if (segment_cut if matroska else movie_cut)(path):
+        raise Refused("cut short: its media ends before the file says it does; get the whole file again")
+    probe = video_probe_once(path)
+    # an empty tag names nothing, and a bare "Lavf" is the muxing app Matroska must write, which ffmpeg
+    # leaves without its version under bitexact; a versioned one is still named, here and by the notes
+    found = ["format " + k for k, v in (probe.get("format", {}).get("tags") or {}).items()
+             if k not in VIDEO_PLAIN_FORMAT_TAGS and v != "" and not (matroska and v == "Lavf")]
+    for stream in probe.get("streams", []):
+        for k, v in (stream.get("tags") or {}).items():
+            # Matroska and WebM carry a DURATION tag on every stream, a time and nothing else; alpha_mode 1 is
+            # the flag a VP9 stream with an alpha track needs, or a browser plays it opaque, and names nothing (a remux
+            # that sets it writes the AlphaMode element and also a SimpleTag that reads back as ALPHA_MODE)
+            # a vendor_id of an MP4 or MOV is read from every sample entry by container(), where ffprobe shows the last
+            if ((k == "language" and (not matroska or LANGUAGE.fullmatch(v))) or v == "" or (matroska and k == "DURATION")
+                    or (not matroska and k == "vendor_id") or (matroska and k == "mimetype" and v.startswith("image/"))
+                    or (matroska and k == "filename" and v in MKV_COVERS)
+                    or (matroska and k.lower() == "alpha_mode" and v == "1")
+                    or (k == "handler_name" and v in VIDEO_PLAIN_HANDLERS)):
+                continue
+            found.append("stream %s %s" % (stream.get("index"), k))
+    found = list(dict.fromkeys(found + [label for label, _ in container(path).found]))
+    return found + ["note " + n for n in video_notes_once(path) if not any(n in f for f in found)]
 
 
 def movie_boxes(f, at, end):
@@ -2322,15 +2394,1145 @@ def segment_cut(path):
     return False
 
 
+# ---- the containers read whole: every box of an MP4 or MOV and every element of a WebM or MKV. ffprobe shows the
+# tags it knows and passes over the rest in silence, so what it does not show is read here from the bytes. A field that
+# names something is named; a box, an element or a value outside these lists is named too, as not understood.
+MOVIE_BRANDS = {b"isom", b"iso2", b"iso3", b"iso4", b"iso5", b"iso6", b"iso7", b"iso8", b"iso9", b"mp41", b"mp42", b"mp71",
+                b"avc1", b"hvc1", b"hev1", b"av01", b"qt  ", b"M4V ", b"M4A ", b"M4VH", b"M4VP", b"M4B ", b"dash", b"msdh", b"msix",
+                b"cmfc", b"cmff", b"cmfs", b"cmf2", b"3gp4", b"3gp5", b"3gp6", b"3g2a", b"dby1", b"f4v ", b"\0\0\0\0"}
+MOVIE_FIRST = {b"ftyp", b"styp", b"moov", b"mdat", b"moof", b"sidx", b"uuid", b"free", b"skip", b"wide", b"pnot"}
+MOVIE_PADDING = {b"free", b"skip", b"wide"}
+MOVIE_UUIDS = {bytes.fromhex("be7acfcb97a942e89c71999491e3afac"): "XMP", bytes.fromhex("d8fec3d61b0e483c92975828877ec481"):
+               "content credentials", bytes.fromhex("0537cdab9d0c4431a72afa561f2a113e"): "EXIF"}
+MOVIE_CREDENTIALS = {b"jumb", b"c2pa", b"c2sh"}
+# boxes of numbers only: the lengths a body has (one for each version of the box)
+MOVIE_NUMBERS = {b"vmhd": 12, b"smhd": 8, b"gmin": 16, b"nmhd": 4, b"sthd": 4, b"hmhd": 20, b"mehd": (8, 12), b"trex": 24,
+                 b"tfdt": (8, 12), b"mfhd": 8, b"mfro": 8, b"cslg": (24, 44), b"clef": 12, b"prof": 12, b"enof": 12, b"load": 16,
+                 b"pasp": 8, b"clap": 32, b"fiel": 2, b"btrt": 12, b"gama": 4, b"mdcv": 24, b"clli": 4, b"SmDm": 28, b"CoLL": 8,
+                 b"dvcC": 24, b"dvvC": 24, b"dvwC": 24, b"st3d": 5, b"chrm": 1, b"enda": 2, b"srat": 8, b"dac3": 3, b"pcmC": 6}
+# tables: a version, a count of rows, and rows of this many bytes
+MOVIE_ROWS = {b"stts": 8, b"ctts": 8, b"stsc": 12, b"stco": 4, b"co64": 8, b"stss": 4, b"stps": 4}
+MOVIE_GROUPS = {b"roll", b"prol", b"rap ", b"tele", b"tsas", b"sync"}
+MOVIE_LINKS = {b"tmcd", b"cdsc", b"subt", b"fall", b"folw", b"forc", b"sync", b"auxl", b"vdep", b"ssrc"}  # tref kinds, chap apart
+MOVIE_HANDLERS = {b"vide", b"auxv", b"soun", b"tmcd", b"text", b"sbtl", b"subt", b"url ", b"alis", b"mdir", b"meta"}
+MOVIE_PLAIN_HANDLERS = VIDEO_PLAIN_HANDLERS | {"DataHandler"}
+MOVIE_FONTS = {b"", b"Serif", b"Sans-Serif", b"Monospace", b"Arial", b"Helvetica", b"Courier", b"Lucida Grande"}
+MOVIE_ROLES = {b"main", b"alternate", b"commentary", b"dub", b"caption", b"subtitle", b"description", b"emergency", b"forced-subtitle"}
+SAMPLE_BOXES = {b"avcC", b"hvcC", b"av1C", b"vpcC", b"esds", b"colr", b"glbl", b"auxi", b"ACLR", b"APRG", b"ARES", b"wave", b"frma", b"alac", b"dec3",
+                b"dOps", b"dfLa", b"chan", b"chnl", b"damr", b"d263", b"mp4a", b"ftab"} | {
+                b"pasp", b"clap", b"fiel", b"btrt", b"gama", b"mdcv", b"clli", b"SmDm", b"CoLL", b"dvcC", b"dvvC", b"dvwC", b"st3d", b"chrm",
+                b"enda", b"srat", b"dac3", b"pcmC"}
+WORDS = re.compile(rb"[A-Za-z][A-Za-z0-9 ._:/\\@-]{5,}")  # what reads as a word in a block of settings that holds none
+COVER_KINDS = {".jpg": (jpeg_names, jpeg_clean), ".png": (png_names, png_clean)}
+REFUSE = "refuse"  # a finding neither a stream copy nor a blank can take away without touching picture or sound
+
+
+def noted(data):
+    """True for settings that hold one of VIDEO_NOTES, which the check names by that note, with its remedy."""
+    return any(note.search(data) for note in VIDEO_NOTES.values())
+
+
+def cover_kind(data):
+    return ".jpg" if data[:3] == b"\xff\xd8\xff" else ".png" if data[:8] == PNG_SIGNATURE else None
+
+
+def avc_settings(data):
+    """What an avcC holds beside its parameter sets, or None."""
+    if len(data) < 7 or data[0] != 1:
+        return "of an unknown form"
+    at, left = 6, data[5] & 31
+    for nal in (7, 8):
+        for _ in range(left):
+            size = int.from_bytes(data[at:at + 2], "big")
+            if data[at + 2:at + 3] and data[at + 2] & 31 != nal:
+                return "with a unit that is no parameter set"
+            at += 2 + size
+        if nal == 7:
+            left, at = (data[at] if at < len(data) else 0), at + 1
+    if data[1] not in (66, 77, 88) and len(data) >= at + 4:
+        left, at = data[at + 3], at + 4
+        for _ in range(left):
+            at += 2 + int.from_bytes(data[at:at + 2], "big")
+    return "cut short" if at > len(data) else "with bytes behind its sets" if data[at:].strip(b"\0") else None
+
+
+def hevc_settings(data):
+    if len(data) < 23 or data[0] != 1:
+        return "of an unknown form"
+    at = 23
+    for _ in range(data[22]):
+        nal, count = data[at] & 63 if at < len(data) else 0, int.from_bytes(data[at + 1:at + 3], "big")
+        at += 3
+        for _ in range(count):
+            if at > len(data):
+                return "cut short"
+            size = int.from_bytes(data[at:at + 2], "big")
+            # 39 and 40 are SEI units: light levels are numbers, but payloads 4 and 5 are free for any program's words
+            if nal not in (32, 33, 34) and not (nal in (39, 40) and sei_numbers(data[at + 4:at + 2 + size])):
+                return "with a note"
+            at += 2 + size
+    return "cut short" if at > len(data) else "with bytes behind its sets" if data[at:].strip(b"\0") else None
+
+
+def flac_settings(data):
+    at = 0
+    while at + 4 <= len(data):
+        block, size = data[at] & 127, int.from_bytes(data[at + 1:at + 4], "big")
+        if block and not (block == 1 and not data[at + 4:at + 4 + size].strip(b"\0")):
+            return "with a comment block"
+        at += 4 + size
+    return None
+
+
+def word_settings(data):
+    return "with words in it" if WORDS.search(data) else None
+
+
+def descriptor_settings(data):
+    """The MPEG-4 descriptors of an esds or iods: numbers, and one block of codec settings with no words."""
+    at = 0
+    while at < len(data):
+        tag, size, at = data[at], 0, at + 1
+        while at < len(data):
+            size, more, at = size << 7 | data[at] & 127, data[at] & 128, at + 1
+            if not more:
+                break
+        body = data[at:at + size]
+        if tag == 0 and not data[at - 2:].strip(b"\0"):
+            return None
+        if tag in (3, 4) and len(body) >= 3:
+            skip = 13
+            if tag == 3:
+                if body[2] & 0x40:
+                    return "with an address"
+                skip = 3 + (2 if body[2] & 0x80 else 0) + (2 if body[2] & 0x20 else 0)
+            why = descriptor_settings(body[skip:])
+            if why:
+                return why
+        elif tag == 5:
+            if word_settings(body):
+                return "with words in it"
+        elif not (tag == 6 and body == b"\x02" or tag == 0x10 and size == 7 and not body[1] & 0x20 or tag == 0x0E and size == 4):
+            return "with a part that is not understood"
+        at += size
+    return None
+
+
+# ---- the net under the walk. The walk claims what it recognises for what it is: the head of a box or an element, a
+# table of numbers proved by its own form, a parameter set read to its last bit, the media the index points to. Every
+# other byte of the file is searched for words, so a field that nobody thought of is red when it holds one.
+# A word is four letters in a row or more, accents included, in ASCII, UTF-8 or UTF-16 of either order. The length
+# byte of a Pascal string stands before its letters and hides nothing.
+TEXT = re.compile(rb"(?:[A-Za-z]|[\xc3-\xca\xce-\xd3][\x80-\xbf]){4,}|(?:\0[A-Za-z\xc0-\xff]){4,}|(?:[A-Za-z\xc0-\xff]\0){4,}")
+WIDE = re.compile(rb"(?:\0[A-Za-z\xc0-\xff]){4,}|(?:[A-Za-z\xc0-\xff]\0){4,}")
+LONG = re.compile(rb"(?:[A-Za-z]|[\xc3-\xca\xce-\xd3][\x80-\xbf]){6,}")
+# the words a format itself writes, matched whole, each group with where it comes from
+KNOWN = {word.encode() for line in (
+    "vide soun auxv tmcd text sbtl subt mdir meta alis mhlr dhlr appl",  # ISO 14496-12 and QuickTime, hdlr and dref
+    "VideoHandler SoundHandler DataHandler",  # ffmpeg, movenc.c, mov_write_hdlr_tag
+    "nclx nclc",  # ISO 14496-12 and QuickTime, colr
+    "roll prol tele tsas sync",  # ISO 14496-12 and 14496-15, the kind of a sample group
+    "ACLR APRG ARES",  # Avid's boxes as ffmpeg writes them for DNxHD, movenc.c, mov_write_avid_tag
+    "alac sowt twos lpcm alaw ulaw apcn apch apcs apco fLaC Opus",  # QuickTime codings, frma
+    "Serif Sans Monospace Arial Helvetica Courier Lucida Grande",  # MOVIE_FONTS above
+    "mpeg mpegB cicp systems auxiliary alpha dash role",  # ISO 23001-8 and 23009-1, the two addresses the walk knows
+    "main alternate commentary caption subtitle description emergency forced",  # MOVIE_ROLES above
+    "vorbis theora",  # the three heads of a Vorbis or Theora track
+    "Lavf webm matroska DURATION ALPHA alpha mode MODE OpusHead",  # ffmpeg, matroskaenc.c; RFC 7845
+    "Latn Cyrl Hans Hant Arab Deva Hebr Jpan Kore Thai",  # ISO 15924, the script of a language
+    "Script Info ScriptType Styles PlayResX PlayResY WrapStyle ScaledBorderAndShadow YCbCr Matrix None",  # an ASS head
+) for word in line.split()}
+MKV_CODECS = set(b"""V_VP8 V_VP9 V_AV1 V_MPEG4/ISO/AVC V_MPEGH/ISO/HEVC V_MPEG4/ISO/ASP V_MPEG4/MS/V3 V_MPEG1 V_MPEG2 V_THEORA
+V_PRORES V_FFV1 V_MJPEG V_UNCOMPRESSED V_QUICKTIME V_MS/VFW/FOURCC A_OPUS A_VORBIS A_FLAC A_AAC A_AC3 A_EAC3 A_ALAC A_DTS A_TRUEHD
+A_MPEG/L1 A_MPEG/L2 A_MPEG/L3 A_PCM/INT/LIT A_PCM/INT/BIG A_PCM/FLOAT/IEEE A_MS/ACM S_TEXT/UTF8 S_TEXT/ASS S_TEXT/SSA S_TEXT/WEBVTT
+S_ASS S_SSA S_VOBSUB S_HDMV/PGS S_DVBSUB D_WEBVTT/SUBTITLES D_WEBVTT/CAPTIONS""".split())  # matroska.org, codec mappings
+
+# the code books libvorbis writes, thousands of packed bits: md5 of the setup head, by our own ffmpeg for 44100 and 48000 Hz,
+# one and two channels, quality -1 to 10. Any other is searched for words, and four letters fall there by chance
+VORBIS_BOOKS = set("""0b6339a19129 1f92705545e0 30a6055bf9d9 32fdefc036f9 34ea921eb050 3a4d949e829c 3cc200b95e85 43a846b20070 4cb14682bee9
+53a0106295e8 63ab60885a90 68ff2c13695d 6d8b64269a8e 72a3e1442d08 753243d0f3a0 77b789674241 7eaa15e5ea37 9926d0e6ca94
+9dc8a1de0534 aeba6cba241f b2d92460fa62 b5a2845c46c3 b653b09eca6e bc6953ebca4f be4b7be59630 c145175c2db5 c3a0de28397e
+cec0a8d18191 d27d1a9ba380 e78c3720f621 fb6b5d944eda fdab46a40134""".split())
+
+
+def house_words():
+    """The login and machine names and the private list, in any case, in one byte a letter or two."""
+    found = []
+    try:
+        found.append(os.getlogin())
+    except OSError:
+        found.append(os.environ.get("USERNAME", ""))
+    found.append(socket.gethostname())
+    try:
+        with open(os.path.expanduser(FONT_NAMES_FILE), encoding="utf-8-sig") as f:
+            found += [line.strip() for line in f]
+    except FileNotFoundError:
+        pass
+    return [re.compile(rb"\0?".join(re.escape(bytes([c])) for c in word.encode()), re.I) for word in found if len(word) >= 3]
+
+
+HOUSE = house_words()
+
+
+def words(data, pattern=TEXT):
+    """The place of the first word in data that no format writes, as a (start, end), or None."""
+    for hit in pattern.finditer(data):
+        if hit[0].replace(b"\0", b"") not in KNOWN and re.search(rb"[A-Za-z]", hit[0]):
+            return hit.span()
+    for trace in HOUSE:
+        hit = trace.search(data)
+        if hit:
+            return hit.span()
+    return None
+
+
+def sei_numbers(data):
+    """True when no message of an SEI unit is of a kind that is free for any program's words. Every message is walked."""
+    data, at = data.replace(b"\0\0\3", b"\0\0"), 0
+    while at < len(data) and data[at:].strip(b"\0") != b"\x80":
+        pair = []
+        for _ in range(2):  # the kind and the size, each in runs of 255
+            value = 0
+            while at < len(data) and data[at] == 255:
+                value, at = value + 255, at + 1
+            if at >= len(data):
+                return False
+            pair.append(value + data[at])
+            at += 1
+        if pair[0] not in (0, 1, 6, 129, 136, 137, 144, 147, 148) or at + pair[1] > len(data):
+            return False
+        at += pair[1]
+    return True
+
+
+class Bits:
+    """The fields of a parameter set. A value outside what the standard allows, or a set that does not end where its
+    bytes end, is a ValueError: then it is no such set, and its bytes are searched as any others."""
+
+    def __init__(self, data):
+        self.bits = "".join(map("{:08b}".format, data.replace(b"\0\0\3", b"\0\0")))
+        self.at, self.last = 0, self.bits.rfind("1")  # the last 1 is the stop bit
+
+    def u(self, n=1, top=None):
+        if self.at + n > self.last:
+            raise ValueError("past its end")
+        value, self.at = int(self.bits[self.at:self.at + n], 2), self.at + n
+        if top is not None and value > top:
+            raise ValueError("out of range")
+        return value
+
+    def ue(self, top):
+        zeros = 0
+        while not self.u():
+            zeros += 1
+        value = (1 << zeros) - 1 + (self.u(zeros) if zeros else 0)
+        if value > top:
+            raise ValueError("out of range")
+        return value
+
+    def close(self):
+        if self.at != self.last or len(self.bits) - self.last > 8:
+            raise ValueError("bytes behind its end")
+
+    def scaling(self, count):
+        for k in range(count):
+            if self.u():
+                last = following = 8
+                for _ in range(16 if k < 6 else 64):
+                    if following:
+                        step = self.ue(256)
+                        following = (last + (step + 1 >> 1 if step & 1 else -(step >> 1))) % 256
+                    last = following or last
+
+    def hrd(self):
+        count = self.ue(31) + 1
+        self.u(8)
+        for _ in range(count):
+            self.ue(1 << 28), self.ue(1 << 28), self.u()
+        self.u(20)
+
+
+def avc_sps(b):
+    profile = b.u(8)
+    b.u(8), b.u(8, 62), b.ue(31)
+    if profile not in (66, 77, 88, 100, 110, 122, 244, 44):
+        raise ValueError("an unknown profile")
+    if profile not in (66, 77, 88):
+        chroma = b.ue(3)
+        if chroma == 3:
+            b.u()
+        b.ue(6), b.ue(6), b.u()
+        if b.u():
+            b.scaling(12 if chroma == 3 else 8)
+    b.ue(12)
+    order = b.ue(2)
+    if order == 0:
+        b.ue(12)
+    elif order == 1:
+        b.u(), b.ue(1 << 17), b.ue(1 << 17)
+        for _ in range(b.ue(16)):
+            b.ue(1 << 17)
+    b.ue(16), b.u(), b.ue(1023), b.ue(1023)
+    if not b.u():
+        b.u()
+    b.u()
+    if b.u():
+        [b.ue(8192) for _ in range(4)]
+    if b.u():
+        if b.u() and b.u(8) == 255:
+            b.u(32)
+        if b.u():
+            b.u()
+        if b.u():
+            b.u(4)
+            if b.u():
+                b.u(24)
+        if b.u():
+            b.ue(5), b.ue(5)
+        if b.u():
+            b.u(32, 1 << 29), b.u(32, 1 << 29), b.u()
+        nal = b.u()
+        if nal:
+            b.hrd()
+        other = b.u()
+        if other:
+            b.hrd()
+        if nal or other:
+            b.u()
+        b.u()
+        if b.u():
+            b.u(), [b.ue(16) for _ in range(6)]
+    b.close()
+
+
+def avc_pps(b):
+    b.ue(255), b.ue(31), b.u(2)
+    b.ue(0), b.ue(31), b.ue(31), b.u(3), b.ue(104), b.ue(104), b.ue(24), b.u(3)  # one slice group: no more is written today
+    if b.at < b.last:
+        eight = b.u()
+        if b.u():
+            b.scaling(6 + 2 * eight)
+        b.ue(24)
+    b.close()
+
+
+def avc_sets(data):
+    """(reader, start, end) of each parameter set of an avcC, without the byte that says its kind."""
+    at, left = 6, data[5] & 31 if len(data) > 6 else 0
+    for reader in (avc_sps, avc_pps):
+        for _ in range(left):
+            size = int.from_bytes(data[at:at + 2], "big")
+            yield reader, at + 3, at + 2 + size
+            at += 2 + size
+        left, at = data[at] if at < len(data) else 0, at + 1
+
+
+class Net:
+    """What Movie and Matroska share: what was recognised, and the search of all the rest."""
+
+    def claim(self, a, b):
+        if b > a:
+            self.claims.append((a, b))
+
+    def numbers(self, a, b, tops=True):
+        """Claims a table of 32-bit numbers. Four letters in a row always fall on the first byte of one of them and make
+        it a thousand million or more, which no count, size or time here is; letters of two bytes are searched for."""
+        rows = self.data[a:b]
+        if not (tops and re.search(rb"[\x41-\xef]", rows[::4])) and not WIDE.search(rows):
+            self.claim(a, b)
+
+    def tiled(self):
+        """True when the media the index points to lies one piece behind the other and fills the media boxes."""
+        ends = sorted(self.owned)
+        inside = all(any(a <= x and y <= b for a, b in self.media) for x, y in (ends[:1] + ends[-1:]))
+        return inside and all(x[1] <= y[0] for x, y in zip(ends, ends[1:])) and not any("no track plays" in l for l, _ in self.found)
+
+    def sets(self, box, data, base):
+        """Claims each parameter set that reads whole and holds no long word."""
+        if box == b"avcC":
+            for reader, a, b in avc_sets(data):
+                try:
+                    reader(Bits(data[a:b]))
+                except ValueError:
+                    continue
+                if not words(data[a:b], LONG) and not WIDE.search(data[a:b]):
+                    self.claim(base + a, base + b)
+
+    def search(self, media):
+        named = [fix[1:] for _, fix in self.found if isinstance(fix, tuple)]
+        at = 0
+        for a, b in sorted(self.claims + media + named) + [(len(self.data),) * 2]:
+            if a > at:
+                hit = words(self.data[at:a])
+                if hit:
+                    place = at + hit[0]
+                    inside = [(y - x, text) for x, y, text in self.places if x <= place < y]
+                    text = min(inside)[1] if inside else "the file"
+                    self.name("words in " + text, REFUSE if " stsd " in text and not text.endswith(" stsd text")
+                              and not noted(self.data[at:a]) else None)
+            at = max(at, b)
+
+
+SETTINGS = {b"avcC": avc_settings, b"hvcC": hevc_settings, b"dfLa": lambda d: flac_settings(d[4:]),
+            b"esds": lambda d: descriptor_settings(d[4:])}
+
+
+class Movie(Net):
+    """What the boxes of an MP4, MOV, M4A or M4V name. found holds (label, fix): fix is (what, start, end) for a run of
+    bytes that a clear can blank in place, None for what a stream copy leaves behind, REFUSE for the rest."""
+
+    def __init__(self, data):
+        self.data, self.found, self.covers, self.drop, self.media, self.owned = data, [], [], set(), [], []
+        self.sizes, self.tracks, self.several, self.quicktime = {}, 0, False, data[8:12] == b"qt  "
+        self.claims, self.places, self.offsets = [], [], []
+        if data[4:8] not in MOVIE_FIRST:
+            return self.raw()
+        self.walk(0, len(data), "", {b"ftyp": self.brands, b"styp": self.brands, b"mdat": self.mdat, b"moov": self.moov,
+                                     b"moof": self.moof, b"mfra": self.mfra, b"sidx": self.sidx})
+        self.unused_media()
+        self.owned.sort()
+        for a, b, row in self.offsets:  # where the chunks lie: proved when they fill the media box, end to end
+            if self.tiled() or not re.search(rb"[\x41-\xef]", self.data[a + (4 if row == 8 else 0):b:row]):
+                self.numbers(a, b, tops=False)
+        # a size that is no size can claim the whole file: only what lies in a media box is media
+        self.media.sort()
+        media, outside = [], False
+        for a, b in self.owned:
+            at = bisect.bisect_right(self.media, (a, len(self.data) + 1)) - 1
+            x, y = self.media[at] if at >= 0 else (0, 0)
+            outside = outside or b > a and not (x <= a and b <= y)
+            media.append((a, min(b, y)))
+        if outside:
+            self.name("an index that points outside the media box", REFUSE)
+        self.search([(a, b) for a, b in media if b > a])
+        for label, fix in self.found:
+            if isinstance(fix, tuple) and any(a < fix[2] and b > fix[1] for a, b in self.owned):
+                raise Refused("%s lies over the media of a track; not understood" % label)
+
+    def name(self, label, fix=None):
+        self.found.append((label, fix))
+
+    def raw(self):
+        """A raw stream under a movie's name has no box to hold words: only its own notes, SEI on H.264 and user data on
+        MPEG-1 and 2. Any other file that does not start with a box is not understood."""
+        start = 4 if self.data[:4] == b"\0\0\0\1" else 3
+        notes = {b"\0\0\0\1": rb"\x00\x00\x01[\x06\x26\x46\x66]", b"\0\0\1\xb3": rb"\x00\x00\x01\xb2"}.get(self.data[:4])
+        if self.data[:3] == b"\0\0\1" and self.data[3] & 31 in (7, 9) and not self.data[3] & 128:
+            notes = rb"\x00\x00\x01[\x06\x26\x46\x66]"
+        if start and self.data[start:start + 2] in (b"\x40\1", b"\x42\1", b"\x44\1", b"\x46\1", b"\x4e\1", b"\x50\1"):
+            notes = rb"\x00\x00\x01[\x4e\x4f\x50\x51]"  # HEVC: its SEI units are 39 and 40
+        if not notes:
+            self.name("a file that is no MP4 or MOV, not understood", REFUSE)
+        elif re.search(notes, self.data):
+            self.name("a note in a raw stream", REFUSE)
+
+    def used(self, a, b):
+        return any(self.data[at:min(at + (1 << 20), b)].strip(b"\0") for at in range(a, b, 1 << 20))
+
+    def blank(self, label, a, b):
+        if self.used(a, b):
+            self.name(label, ("zero", a, b))
+
+    def number(self, at, size=4):
+        return int.from_bytes(self.data[at:at + size], "big")
+
+    def boxes(self, at, end, where):
+        while at < end:
+            size, box, body = self.number(at), self.data[at + 4:at + 8], at + 8
+            if size == 1:
+                size, body = self.number(at + 8, 8), at + 16
+            elif size == 0 and not where and box.strip(b"\0"):
+                size = end - at  # the last box of a file can run to its end
+            if end - at < 8 or size < body - at or at + size > end:
+                return self.blank("bytes that are no box in " + (where or "the file"), at, end)
+            self.claim(at, body)
+            self.places.append((at, at + size, (where + " " if where else "") + box.decode("ascii", "backslashreplace")))
+            yield box, at, body, at + size
+            at += size
+
+    def walk(self, at, end, where, known):
+        for box, start, body, stop in self.boxes(at, end, where):
+            text = (where + " " if where else "") + box.decode("ascii", "backslashreplace")
+            if box in MOVIE_PADDING:
+                self.blank("words in a %s box" % box.decode(), body, stop)
+            elif box in known and known[box]:
+                known[box](body, stop, text)
+            elif box == b"udta":
+                self.udta(body, stop, text)
+            elif box == b"meta":
+                self.meta(start, body, stop, text)
+            elif box == b"uuid":
+                self.name("%s in a uuid box" % MOVIE_UUIDS.get(self.data[body:body + 16], "something not understood"),
+                          ("free", start, stop))
+            elif box in MOVIE_CREDENTIALS:
+                self.name("content credentials in a %s box" % box.decode(), ("free", start, stop))
+            elif box in MOVIE_NUMBERS:
+                sizes = MOVIE_NUMBERS[box]
+                sizes = sizes if isinstance(sizes, tuple) else (sizes,)
+                want = sizes[-1] if self.data[body] == 1 else sizes[0]
+                if stop - body < want:
+                    self.name("%s of an unknown form" % text, REFUSE)
+                if box in (b"dvcC", b"dvvC", b"dvwC"):
+                    want = 5  # what follows is reserved and zero
+                self.blank("bytes behind the numbers of %s" % text, body + want, stop)
+            elif box in MOVIE_ROWS:
+                rows = min(stop, body + 8 + self.number(body + 4) * MOVIE_ROWS[box])
+                if box in (b"stco", b"co64"):
+                    self.offsets.append((body + 8, rows, MOVIE_ROWS[box]))
+                else:
+                    self.numbers(body + 8, rows)
+                self.blank("bytes behind the rows of %s" % text, rows, stop)
+            elif not (box == b"\0\0\0\0" and body == stop):
+                self.name("box %s, not understood" % text, REFUSE if where.startswith("stream") else None)
+
+    def brands(self, body, stop, text):
+        for at in [body] + list(range(body + 8, stop, 4)):
+            if self.data[at:min(at + 4, stop)] not in MOVIE_BRANDS:
+                self.name("a file brand that is not understood")
+            else:
+                self.claim(at, at + 4)
+
+    def mdat(self, body, stop, text):
+        self.media.append((body, stop))
+
+    def moov(self, body, stop, text):
+        self.walk(body, stop, "moov", {b"mvhd": self.times, b"trak": self.trak, b"mvex": self.inside({b"trex": self.trex}), b"iods": self.settings})
+
+    def trex(self, body, stop, text):
+        self.sizes[self.number(body + 4)] = self.number(body + 16)
+        self.blank("bytes behind the numbers of " + text, body + 24, stop)
+
+    def inside(self, known):
+        return lambda body, stop, text: self.walk(body, stop, text, known)
+
+    def settings(self, body, stop, text):
+        box = text[-4:].encode("latin-1")
+        data = self.data[body + 4 * (box == b"iods"):stop]
+        why = (descriptor_settings if box == b"iods" else SETTINGS.get(box, word_settings))(data)
+        if box == b"glbl" and data.strip(b"\0"):
+            why = "of an unknown form"
+        if why and not noted(data):
+            self.name("%s %s" % (text, why), REFUSE)
+        self.sets(box, data, stop - len(data))
+
+    def times(self, body, stop, text):
+        box, long = text[-4:], self.data[body] == 1
+        at = body + (20 if long else 12)
+        self.blank("creation_time in " + text, body + 4, at)
+        if not long and box != "tkhd":
+            self.numbers(at, at + 4), self.numbers(at + 4, at + 8)
+        if box == "mdhd":
+            code = at + (12 if long else 8)
+            if self.number(code, 2) < 1 << 15 and all(0 < self.number(code, 2) >> n & 31 < 27 for n in (0, 5, 10)):
+                self.claim(code, code + 2)  # a language of three letters, five bits each
+        if box == "mvhd":
+            at += 12 if long else 8
+            self.blank("reserved bytes of mvhd", at + 6, at + 16)
+            self.blank("reserved bytes of mvhd", at + 52, at + 76)
+            at += 80
+        elif box == "tkhd":
+            self.track, at = self.number(at), at + 4
+            self.blank("reserved bytes of tkhd", at, at + 4)
+            at += 12 if long else 8
+            self.blank("reserved bytes of tkhd", at, at + 8)
+            at += 60
+        else:
+            at += 16 if long else 12
+            self.blank("quality of mdhd", at - 2, at)
+        self.blank("bytes behind the numbers of " + text, at, stop)
+
+    def trak(self, body, stop, text):
+        where, self.kind, self.entry, self.track = "stream %d" % self.tracks, b"", None, 0
+        self.tracks += 1
+        table = {b"stsd": self.stsd, b"stsz": self.stsz, b"stz2": self.stz2, b"sdtp": self.settings, b"sgpd": self.group, b"sbgp": self.group}
+        gmhd = {b"text": self.settings, b"tmcd": self.inside({b"tcmi": self.tcmi})}
+        minf = {b"hdlr": self.hdlr, b"dinf": self.inside({b"dref": self.dref}), b"stbl": self.inside(table), b"gmhd": self.inside(gmhd)}
+        mdia = {b"mdhd": self.times, b"hdlr": self.hdlr, b"minf": self.inside(minf), b"elng": self.elng}
+        self.walk(body, stop, where, {b"tkhd": self.times, b"edts": self.inside({b"elst": self.elst}), b"mdia": self.inside(mdia),
+                                      b"tref": self.tref, b"tapt": self.inside({})})
+        if self.kind == b"meta":
+            self.name(where + " a track of metadata")
+            self.drop.add(self.track)
+        self.chunks(track_tables(self.data, body, stop))
+
+    def tref(self, body, stop, text):
+        for box, _, start, end in self.boxes(body, stop, text):
+            if box == b"chap":
+                self.name("chapter titles in a track")
+                self.drop.update(self.number(at) for at in range(start, end, 4))
+            elif box not in MOVIE_LINKS:
+                self.name("box %s %s, not understood" % (text, box.decode("ascii", "backslashreplace")), REFUSE)
+
+    def elst(self, body, stop, text):
+        self.blank("bytes behind the rows of " + text, body + 8 + self.number(body + 4) * (20 if self.data[body] == 1 else 12), stop)
+
+    def stsz(self, body, stop, text):
+        self.numbers(body + 12, body + 12 + (0 if self.number(body + 4) else 4 * self.number(body + 8)))
+        self.blank("bytes behind the rows of " + text, body + 12 + (0 if self.number(body + 4) else 4 * self.number(body + 8)), stop)
+
+    def stz2(self, body, stop, text):
+        self.blank("bytes behind the rows of " + text, body + 12 + (self.number(body + 8) * self.data[body + 7] + 7) // 8, stop)
+
+    def group(self, body, stop, text):
+        if self.data[body + 4:body + 8] not in MOVIE_GROUPS or WORDS.search(self.data[body + 8:stop]):
+            self.name("box %s, not understood" % text, REFUSE)
+
+    def elng(self, body, stop, text):
+        if not LANGUAGE.fullmatch(self.data[body + 4:stop].rstrip(b"\0").decode("latin-1")):
+            self.name("words in the language of " + text, REFUSE)
+
+    def tcmi(self, body, stop, text):
+        name = self.data[body + 24:stop].rstrip(b"\0")
+        if name not in MOVIE_FONTS and name[1:] not in MOVIE_FONTS:
+            self.name("words in the font name of " + text, ("zero", body + 24, stop))
+
+    def hdlr(self, body, stop, text):
+        where, kind = " ".join(text.split()[:2]), self.data[body + 8:body + 12]
+        if self.data[body + 4:body + 8] not in (b"\0\0\0\0", b"mhlr", b"dhlr"):
+            self.name(where + " words in the handler's kind", ("zero", body + 4, body + 8))
+        if kind not in MOVIE_HANDLERS:
+            self.name(where + " a kind of track that is not understood", REFUSE)
+        for at, ok in ((4, self.data[body + 4:body + 8] in (b"mhlr", b"dhlr")), (8, kind in MOVIE_HANDLERS),
+                       (12, kind == b"mdir" and self.data[body + 12:body + 16] == b"appl")):
+            if ok:  # each code by its own place, since they stand one against the other
+                self.claim(body + at, body + at + 4)
+        if text.endswith("mdia hdlr"):
+            self.kind = kind
+        if not (kind == b"mdir" and self.data[body + 12:body + 16] == b"appl"):  # every iTunes cover list says it
+            self.blank(where + " handler manufacturer", body + 12, body + 16)
+        self.blank(where + " handler flags", body + 16, body + 24)
+        said = self.data[body + 24:stop].rstrip(b"\0")
+        if not any(said in (n.encode(), bytes([len(n)]) + n.encode()) for n in MOVIE_PLAIN_HANDLERS):
+            self.name(where + " handler_name", ("zero", body + 24, stop))
+
+    def dref(self, body, stop, text):
+        for box, _, start, end in self.boxes(body + 8, stop, text):
+            if not self.data[start + 3] & 1:
+                self.name("the media is in another file, which %s names" % text, REFUSE)
+            elif box not in (b"url ", b"alis", b"urn "):
+                self.name("box %s %s, not understood" % (text, box.decode("ascii", "backslashreplace")), REFUSE)
+            else:
+                self.blank("a file address in " + text, start + 4, end)
+
+    def stsd(self, body, stop, text):
+        where, seen = " ".join(text.split()[:2]), set()
+        for box, _, at, end in self.boxes(body + 8, stop, text):
+            seen.add(self.data[at - 4:at + 12] + self.data[at + 16:at + 42] + self.data[at + 74:end])
+            self.blank(where + " reserved bytes of a sample entry", at, at + 6)
+            if self.kind in (b"vide", b"auxv", b"soun"):
+                if self.data[at + 12:at + 16].strip(b"\0 "):  # every entry of the track, where ffprobe shows the last one
+                    self.name(where + " vendor_id", ("zero", at + 12, at + 16))
+                self.blank(where + " revision of a sample entry", at + 10, at + 12)
+            if self.kind in (b"vide", b"auxv"):
+                if (self.number(at + 8, 2) > 3 or self.number(at + 16) > 1024 or self.number(at + 20) > 1024
+                        or max(self.number(at + 28), self.number(at + 32)) > 4800 << 16 or self.data[at + 76:at + 78] == b"\0\0"):
+                    self.name(where + " a sample entry that is not understood", REFUSE)
+                self.blank(where + " reserved bytes of a sample entry", at + 36, at + 40)
+                self.blank(where + " encoder", at + 42, at + 74)  # the compressor name, its length byte included
+                child = at + 78
+            elif self.kind == b"soun":
+                version, child = self.number(at + 8, 2), at + 28
+                if version == 1 and (at + 44 >= end or self.data[at + 48:at + 52] in SAMPLE_BOXES):
+                    child = at + 44
+                elif version == 2:
+                    child = at + 64
+                self.entry = (version, at, box)
+            elif self.kind == b"tmcd":
+                child = at + 26
+            elif box == b"tx3g":
+                child = at + 38
+            elif self.kind == b"meta" or box == b"text":  # goes whole when it is a list of chapters
+                if self.kind != b"meta" and WORDS.search(self.data[at:end]):
+                    self.name(where + " words in a text entry")
+                continue
+            else:
+                self.name(where + " a sample entry that is not understood", REFUSE)
+                continue
+            self.walk(child, end, text, dict.fromkeys(SAMPLE_BOXES - set(MOVIE_NUMBERS), self.sample_box) if self.kind != b"tmcd" else
+                      {b"name": lambda a, b, t: self.name(where + " reel_name", ("free", a - 8, b))})
+        self.several = self.several or len(seen) > 1
+
+    def sample_box(self, body, stop, text):
+        box, data = text[-4:].encode("latin-1"), self.data[body:stop]
+        if box == b"wave":
+            return self.walk(body, stop, text, dict.fromkeys(SAMPLE_BOXES - set(MOVIE_NUMBERS), self.sample_box))
+        if box == b"colr":
+            if data[:4] not in (b"nclx", b"nclc") or len(data) > 11:
+                self.name(text + " with a colour profile, which can carry a name", REFUSE)
+        elif box == b"auxi":
+            if data[4:].rstrip(b"\0") != b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha":
+                self.name(text + ", not understood", REFUSE)
+        elif box in (b"ACLR", b"APRG", b"ARES", b"frma"):
+            if len(data) != 4 if box == b"frma" else data[:8] != box + b"0001" or WORDS.search(data[8:]):
+                self.name(text + ", not understood", REFUSE)
+        elif box == b"damr":
+            self.blank(" ".join(text.split()[:2]) + " vendor_id", body, body + 4)
+            self.blank("bytes behind the numbers of " + text, body + 9, stop)
+        elif box == b"ftab":
+            at = 2
+            for _ in range(int.from_bytes(data[:2], "big")):
+                size = data[at + 2] if at + 2 < len(data) else 0
+                if data[at + 3:at + 3 + size].rstrip(b"\0") not in MOVIE_FONTS:
+                    self.name(text + " with a font name that is not understood", REFUSE)
+                at += 3 + size
+            self.blank("bytes behind the numbers of " + text, body + at, stop)
+        else:
+            self.settings(body, stop, text)
+
+    def udta(self, body, stop, text):
+        for box, start, inner, end in self.boxes(body, stop, text):
+            if box in MOVIE_PADDING:
+                self.blank("words in a %s box" % box.decode(), inner, end)
+            elif box == b"meta":
+                self.meta(start, inner, end, text + " meta")
+            elif box == b"kind":
+                role = self.data[inner + 4:end].rstrip(b"\0").split(b"\0")
+                if len(role) != 2 or role[0] != b"urn:mpeg:dash:role:2011" or role[1] not in MOVIE_ROLES:
+                    self.name("words in " + text + " kind", ("free", start, end))
+            elif box.strip(b"\0") or inner != end:
+                what = {b"XMP_": "XMP", b"chpl": "chapter titles", b"name": "a track name"}.get(box, "tag " + box.decode("ascii", "backslashreplace"))
+                self.name("%s in %s" % ("content credentials" if box in MOVIE_CREDENTIALS else what, text), ("free", start, end))
+
+    def meta(self, start, body, stop, text):
+        """Only the cover list of iTunes, with a handler, pictures and nothing else, is known; any other goes whole."""
+        covers, other, at = [], False, body if self.data[body + 4:body + 8] == b"hdlr" else body + 4
+        before = len(self.found)
+        for box, _, inner, end in self.boxes(at, stop, text):
+            if box == b"hdlr" and self.data[inner + 8:inner + 12] == b"mdir":
+                self.hdlr(inner, end, text + " hdlr")
+            elif box == b"ilst":
+                for item, _, a, b in self.boxes(inner, end, text + " ilst"):
+                    if item == b"covr":
+                        for _, _, c, d in self.boxes(a, b, text):
+                            covers.append(self.data[c + 8:d])
+                            self.claim(c + 8, d)  # judged below by the picture's own reader
+                    other = other or item != b"covr"
+            elif box in MOVIE_PADDING:
+                self.blank("words in a %s box" % box.decode(), inner, end)
+            else:
+                other = True
+        if other:
+            del self.found[before:]
+            self.name("tags in " + text, None if covers else ("free", start, stop))
+        for cover in covers:
+            kind = cover_kind(cover)
+            if not kind:
+                self.name("a cover picture of a kind that is not understood", REFUSE)
+                continue
+            self.covers.append((kind, cover))
+            for what in COVER_KINDS[kind][0](cover):
+                self.name("cover picture " + what)
+
+    def chunks(self, tables):
+        """Where the samples of a track lie, so that bytes of the media box that no track plays are seen."""
+        places = numbers(tables.get(b"co64", b""), 4, 8) or numbers(tables.get(b"stco", b""), 4)
+        sizes, runs = tables.get(b"stsz", b""), numbers(tables.get(b"stsc", b""), 4, row=3)
+        if not places or any(not flag for flag in self.links(tables.get(b"dref", b""))):
+            return
+        same, each = int.from_bytes(sizes[:4], "big"), numbers(sizes, 8)
+        per, row = 1, same
+        if same == 1 and self.entry:  # old QuickTime sound counts frames there, not bytes
+            version, at, coding = self.entry
+            if version == 1 and self.number(at + 28):
+                per, row = self.number(at + 28), self.number(at + 36)
+            elif version == 2:
+                per, row = self.number(at + 60) or 1, self.number(at + 56)
+            else:
+                # the two telephone codings write 16 there and keep 8 bits a sample
+                per, row = 8, self.number(at + 16, 2) * (8 if coding in (b"alaw", b"ulaw") else self.number(at + 18, 2))
+        first, starts = 0, [n - 1 for n in runs[0::3]] + [len(places)]
+        for k, samples in enumerate(runs[1::3]):
+            for chunk in range(starts[k], min(starts[k + 1], len(places))):
+                size = -(-samples // per) * row if same else sum(each[first:first + samples])
+                first += samples
+                self.owned.append((places[chunk], places[chunk] + size))
+
+    @staticmethod
+    def links(table):
+        at = 4
+        while at + 12 <= len(table):
+            yield table[at + 11] & 1
+            at += max(12, int.from_bytes(table[at:at + 4], "big"))
+
+    def moof(self, body, stop, text):
+        self.base = self.next = body - 8
+        self.walk(body, stop, "moof", {b"traf": self.traf})
+
+    def traf(self, body, stop, text):
+        self.run = self.size = 0
+        self.walk(body, stop, text, {b"tfhd": self.tfhd, b"trun": self.trun, b"sgpd": self.group, b"sbgp": self.group, b"sdtp": self.settings})
+
+    def tfhd(self, body, stop, text):
+        flags, track, at = self.number(body) & 0xFFFFFF, self.number(body + 4), body + 8
+        self.run, self.size = self.base if flags & 0x20000 else self.next, self.sizes.get(track, 0)
+        for bit, width in ((1, 8), (2, 4), (8, 4), (16, 4), (32, 4)):
+            if flags & bit:
+                self.run = self.number(at, 8) if bit == 1 else self.run
+                self.size = self.number(at) if bit == 16 else self.size
+                at += width
+        self.origin = self.run
+        self.blank("bytes behind the numbers of " + text, at, stop)
+
+    def trun(self, body, stop, text):
+        flags, count, at = self.number(body) & 0xFFFFFF, self.number(body + 4), body + 8
+        if flags & 1:
+            self.run, at = self.origin + int.from_bytes(self.data[at:at + 4], "big", signed=True), at + 4
+        at += 4 if flags & 4 else 0
+        fields = [bit for bit in (0x100, 0x200, 0x400, 0x800) if flags & bit]
+        end = at + 4 * count * len(fields)
+        size = count * self.size
+        if flags & 0x200:
+            size = sum(struct.unpack(">%dI" % (count * len(fields)), self.data[at:end])[fields.index(0x200)::len(fields)])
+        self.owned.append((self.run, self.run + size))
+        self.numbers(body, end)
+        self.run = self.next = self.run + size
+        self.blank("bytes behind the rows of " + text, end, stop)
+
+    def sidx(self, body, stop, text):
+        at = body + (28 if self.data[body] == 1 else 20)
+        for row in range(at + 4, min(stop, at + 4 + 12 * self.number(at + 2, 2)), 12):
+            if self.number(row + 8) & 0x0FFFFFFF < 1 << 16 and self.number(row) & 0x7FFFFFFF < 0x41 << 24:
+                self.numbers(row, row + 8)
+                self.claim(row + 8, row + 12)
+        self.blank("bytes behind the rows of sidx", at + 4 + 12 * self.number(at + 2, 2), stop)
+
+    def mfra(self, body, stop, text):
+        def tfra(a, b, where):
+            widths = self.number(a + 8)
+            row = (16 if self.data[a] == 1 else 8) + sum((widths >> n & 3) + 1 for n in (0, 2, 4))
+            self.blank("bytes behind the rows of " + where, a + 16 + row * self.number(a + 12), b)
+        self.walk(body, stop, "mfra", {b"tfra": tfra})
+
+    def unused_media(self):
+        ranges, k = sorted(self.owned), 0
+        for start, stop in sorted(self.media):
+            at = start
+            for a, b in ranges:
+                if a >= stop:
+                    break
+                if a > at and self.used(at, a):
+                    return self.name("bytes in the media box that no track plays")
+                at = max(at, b)
+            if at < stop and self.used(at, stop):
+                return self.name("bytes in the media box that no track plays")
+
+
+# the elements of a WebM or MKV, by the ones that hold them: "u" a number, "f" a float, a dict what an element holds,
+# and any other word a check of its own (Matroska.leaf)
+def elements(numbers_, **others):
+    found = {int(k, 16): "u" for k in numbers_.split()}
+    found.update({int(k[1:], 16): v for k, v in others.items()})
+    return found
+
+
+MKV_BLOCK = elements("9B FB FA 75A2", xA1="media", x75A1={0xA6: {0xEE: "add", 0xA5: "added"}})
+MKV_CLUSTER = elements("E7 A7 AB", xA3="media", xA0=MKV_BLOCK)
+MKV_VIDEO = elements("9A 9D 53B8 53B9 B0 BA 54AA 54BB 54CC 54DD 54B0 54BA 54B2 54B3 2FB523 2383E3",
+                     x53C0="alpha", x2EB524="four", x55B0=elements("55B1 55B2 55B3 55B4 55B5 55B6 55B7 55B8 55B9 55BA 55BB 55BC 55BD",
+                                    x55D0=elements("55D1 55D2 55D3 55D4 55D5 55D6 55D7 55D8 55D9 55DA")),
+                     x7670=elements("7671 7673 7674 7675"))
+MKV_TRACK = elements("D7 73C5 83 B9 88 55AA 55AB 55AC 55AD 55AE 55AF 9C 6DE7 6DF8 23E383 234E7A 23314F 55EE AA 6FAB 56AA 56BB",
+                     x536E="a track name", x22B59C="language", x22B59D="language", x86="codec", x63A2="private",
+                     x258688="a codec name", x3A9697="codec settings", x3B4040="an address", x26B240="an address",
+                     xE0=MKV_VIDEO, xE1=elements("B5 78B5 9F 6264 52F1"),
+                     x6D80={0x6240: elements("5031 5032 5033", x5034=elements("4254", x4255="words"))},
+                     x41E4=elements("41F0 41E7", x41A4="a block name", x41ED="words"))
+MKV_INFO = elements("2AD7B1 4489", x4D80="app", x5741="app", x7BA9="a title", x4461="creation_time", x73A4="uid", x7384="a file name",
+                    x3CB923="uid", x3C83AB="a file name", x3EB923="uid", x3E83BB="a file name", x4444="uid")
+MKV_TAGS = {0x7373: {0x63C0: elements("68CA 63C5 63C9 63C4 63C6", x63CA="a tag target"), 0x67C8: "tag"}}
+MKV_SEGMENT = {0x114D9B74: {0x4DBB: elements("53AC", x53AB="four")}, 0x1549A966: MKV_INFO, 0x1654AE6B: {0xAE: MKV_TRACK},
+               0x1F43B675: MKV_CLUSTER, 0x1254C367: MKV_TAGS, 0x1941A469: {0x61A7: "attachment"}, 0x1043A770: "chapter titles",
+               0x1C53BB6B: {0xBB: elements("B3", xB7=elements("F7 F1 F0 B2 5378 EA", xDB=elements("96")))}}
+MKV_FILE = {0x1A45DFA3: elements("4286 42F7 42F2 42F3 4287 4285", x4282="doctype"), 0x18538067: MKV_SEGMENT}
+MKV_COVERS = {"cover.jpg", "cover.jpeg", "cover.png", "small_cover.jpg", "small_cover.png", "cover_land.jpg", "cover_land.png",
+              "small_cover_land.jpg", "small_cover_land.png"}
+MKV_CODEC = re.compile(rb"[VASB]_[A-Z0-9_./]{2,30}")
+CLOCK = re.compile(rb"[\d:.]*")
+
+
+class Matroska(Net):
+    """What the elements of a WebM or MKV name; found, covers and drop as in Movie."""
+
+    def __init__(self, data):
+        self.data, self.found, self.covers, self.drop, self.several, self.codec = data, [], [], set(), False, b""
+        self.alpha = self.added = False
+        self.claims, self.places, self.declared, self.played = [], [], set(), set()
+        self.walk(0, len(data), MKV_FILE, "the file")
+        if self.played - self.declared:
+            self.name("a block of a track that is not declared", REFUSE)
+        self.search([])
+        if self.added and not self.alpha:  # the second picture of an alpha track is the one addition known here
+            self.name("data beside the blocks, not understood", REFUSE)
+
+    def name(self, label, fix=None):
+        self.found.append((label, fix))
+
+    def field(self, at, end, marked):
+        """The number of an id (its marker kept) or of a size (its marker cut, None when the writer never knew it)."""
+        head = self.data[at] if at < end else 0
+        width = 9 - head.bit_length()
+        if not head or at + width > end:
+            return None, 0
+        value = int.from_bytes(self.data[at:at + width], "big")
+        if marked:
+            return value, width
+        value &= (1 << 7 * width) - 1
+        return (None if value == (1 << 7 * width) - 1 else value), width
+
+    def walk(self, at, end, known, where):
+        """Reads the elements from at to end; returns where it stopped, which is before end only for a cluster of unknown
+        length, at the first element that is not its own."""
+        while at < end:
+            element, width = self.field(at, end, True)
+            size, more = self.field(at + width, end, False) if width else (None, 0)
+            body = at + width + more
+            if not width or not more or (size is not None and body + size > end):
+                if self.data[at:end].strip(b"\0"):
+                    self.name("bytes that are no element in " + where)
+                return end
+            what, stop = known.get(element), end if size is None else body + size
+            self.claim(at, body)
+            if not isinstance(what, dict) and element != 0xEC:
+                self.places.append((at, stop, "element %X in %s" % (element, where)))
+            if known is MKV_CLUSTER and what is None and element in MKV_SEGMENT:
+                return at
+            if element == 0xEC:
+                if self.data[body:stop].strip(b"\0"):
+                    self.name("words in a void element")
+            elif element == 0xBF and size == 4:  # the checksum of all that stands beside it
+                if int.from_bytes(self.data[body:stop], "little") != zlib.crc32(self.data[stop:end]):
+                    self.name("a checksum that is not true in " + where)
+                self.claim(body, stop)
+            elif isinstance(what, dict):
+                if size is None and element not in (0x18538067, 0x1F43B675):
+                    self.name("an element of unknown length in " + where, REFUSE)
+                    return end
+                stop = self.walk(body, stop, what, "element %X" % element)
+            elif what == "u" and size is not None and size <= 8:
+                if element == 0xD7 and known is MKV_TRACK:
+                    self.declared.add(int.from_bytes(self.data[body:stop], "big"))
+            elif what == "media":
+                track, wide = self.field(body, stop, False)
+                self.played.add(track)
+                if not wide or stop - body < wide + 3:
+                    self.name("a block that is not understood", REFUSE)
+                self.claim(body, stop)
+            else:
+                self.leaf(what, body, stop, "element %X in %s, not understood" % (element, where))
+            at = stop
+        return end
+
+    def parts(self, body, stop):
+        while body < stop:
+            element, width = self.field(body, stop, True)
+            size, more = self.field(body + width, stop, False) if width else (None, 0)
+            if size is None or not more or body + width + more + size > stop:
+                if self.data[body:stop].strip(b"\0"):
+                    yield None, self.data[body:stop]  # bytes that are no element
+                return
+            self.claim(body, body + width + more)
+            body += width + more
+            yield element, self.data[body:min(body + size, stop)]
+            body += size
+
+    def leaf(self, what, body, stop, unknown):
+        data = self.data[body:stop]
+        text = data.rstrip(b"\0")
+        if what in (None, "u"):
+            self.name(unknown)
+        elif what == "app":  # the bare name ffmpeg leaves under bitexact, which Matroska must have
+            if text not in (b"", b"Lavf"):
+                self.name("format encoder")
+        elif what == "doctype":
+            if text not in (b"webm", b"matroska"):
+                self.name("a file kind that is not understood", REFUSE)
+        elif what == "uid":
+            if len(data) != 16 or re.fullmatch(rb"[ -~]+\0*", data):
+                self.name("words in a file number")
+        elif what == "language":
+            if text and not LANGUAGE.fullmatch(text.decode("latin-1")):
+                self.name("words in the language of a track")
+        elif what == "codec":
+            self.codec = text
+            if text not in MKV_CODECS:
+                self.name("a codec that is not understood", REFUSE)
+            else:
+                self.claim(body, stop)
+        elif what == "private":
+            self.private(data, body)
+        elif what == "add":
+            if len(data) > 1 or (data.strip(b"\0") not in (b"", b"\x01", b"\x04")):
+                self.name("a block addition that is not understood", REFUSE)
+        elif what == "added":
+            self.added = True
+            self.claim(body, stop)  # a picture, as the media of a block
+        elif what == "alpha":
+            self.alpha = self.alpha or data.lstrip(b"\0") == b"\x01"
+        elif what == "words":
+            if word_settings(data):
+                self.name("words in " + unknown.split(",")[0], REFUSE)
+        elif what == "four":
+            if len(data) > 4:
+                self.name(unknown)
+        elif what == "tag":
+            tag, twice = self.single(body, stop)
+            name, value = tag.pop(0x45A3, b"").rstrip(b"\0"), tag.pop(0x4487, b"").rstrip(b"\0")
+            flag, language = tag.pop(0x4484, b""), tag.pop(0x447A, b"und").rstrip(b"\0")
+            plain = name == b"DURATION" and CLOCK.fullmatch(value) or name.lower() == b"alpha_mode" and value == b"1" or not name and not value
+            if not plain or tag or twice or len(flag) > 1 or not LANGUAGE.fullmatch(language.decode("latin-1")):
+                self.name("a tag")
+        elif what == "attachment":
+            self.attachment(*self.single(body, stop))
+            self.claim(body, stop)  # each part of it judged there
+        elif text:
+            self.name(what)
+
+    def single(self, body, stop):
+        """The parts of an element whose parts stand once each, and True when one stands twice or is no element."""
+        found = list(self.parts(body, stop))
+        return dict(found), len({element for element, _ in found}) < len(found) or any(element is None for element, _ in found)
+
+    def attachment(self, part, twice):
+        name, picture = part.pop(0x466E, b"").rstrip(b"\0").decode("latin-1"), part.pop(0x465C, b"")
+        kind = cover_kind(picture)
+        if not kind:
+            return self.name("an attached file that is no picture", REFUSE)
+        self.covers.append((kind, picture))
+        number = part.pop(0x46AE, b"")
+        twice = twice or len(number) > 8 or bool(words(number))
+        media = part.pop(0x4660, b"").rstrip(b"\0")
+        if name not in MKV_COVERS or part or twice or media not in (b"image/jpeg", b"image/png"):
+            self.name("words beside an attached picture")
+        for what in COVER_KINDS[kind][0](picture):
+            self.name("cover picture " + what)
+
+    def private(self, data, body):
+        codec, why = self.codec, None
+        self.sets({b"V_MPEG4/ISO/AVC": b"avcC", b"V_MPEGH/ISO/HEVC": b"hvcC"}.get(codec, codec), data, body)
+        if codec in (b"A_VORBIS", b"V_THEORA"):
+            at, ends = 1, []
+            for _ in range(data[0] if data else 0):  # sizes of the first two headers, in runs of 255
+                size = 0
+                while at < len(data):
+                    size, at = size + data[at], at + 1
+                    if data[at - 1] != 255:
+                        break
+                ends.append(size)
+            if len(ends) == 2:
+                start = at + ends[0] + 7
+                end = at + sum(ends)
+                size = int.from_bytes(data[start:start + 4], "little")
+                runs, start = [(start + 4, start + 4 + size)], start + 4 + size
+                count, start = int.from_bytes(data[start:start + 4], "little"), start + 4
+                for _ in range(min(count, len(data))):
+                    size = int.from_bytes(data[start:start + 4], "little")
+                    runs.append((start + 4, start + 4 + size))
+                    start += 4 + size
+                for a, b in runs:
+                    if b > end:
+                        return self.name("sound settings that are not understood", REFUSE)
+                    if data[a:b].strip(b" \0"):
+                        self.name("words in the sound settings", ("space", body + a, body + b))
+                if hashlib.md5(data[end:]).hexdigest()[:12] in VORBIS_BOOKS:
+                    self.claim(body + end, body + len(data))
+                return None
+            why = "of an unknown form"
+        elif codec == b"V_MPEG4/ISO/AVC":
+            why = avc_settings(data)
+        elif codec == b"V_MPEGH/ISO/HEVC":
+            why = hevc_settings(data)
+        elif codec == b"A_FLAC":
+            why = flac_settings(data[4:]) if data[:4] == b"fLaC" else "of an unknown form"
+        elif codec == b"A_OPUS":
+            why = word_settings(data[8:]) if data[:8] == b"OpusHead" else "of an unknown form"
+        elif codec in (b"S_TEXT/ASS", b"S_TEXT/SSA"):
+            head = data.split(b"[V4", 1)[0].replace(b"\r", b"").split(b"\n")
+            plain = (b"", b"[script info]", b"scripttype", b"playresx", b"playresy", b"wrapstyle", b"scaledborderandshadow", b"ycbcr matrix")
+            why = "with words in it" if any(line.lstrip(b"\xef\xbb\xbf").split(b":")[0].strip().lower() not in plain for line in head) else None
+        else:
+            why = word_settings(data)
+        if why and not noted(data):
+            self.name("codec settings " + why, REFUSE)
+
+
+def container(path):
+    """The Movie or Matroska of a file, read through a memory map, so a long film is never held whole."""
+    with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        found = (Matroska if os.path.splitext(path)[1].lower() in (".webm", ".mkv") else Movie)(data)
+        found.data = None
+        return found
+
+
+def blank_in_place(path, found):
+    """Writes zeros (or spaces) over each finding that has a place, and "free" over the name of a box that goes: no
+    byte moves, so every packet stays where the index says."""
+    with open(path, "r+b") as f:
+        for _, fix in found:
+            if isinstance(fix, tuple):
+                what, at, end = fix
+                if what == "free":
+                    f.seek(at)
+                    at += 16 if f.read(4) == b"\0\0\0\1" else 8
+                    f.seek(fix[1] + 4)
+                    f.write(b"free")
+                f.seek(at)
+                while at < end:
+                    at += f.write((b" " if what == "space" else b"\0") * min(1 << 20, end - at))
+
+
 def video_scrub(path, tmp):
+    held = container(path)
+    hard = [label for label, fix in held.found if fix == REFUSE]
+    if hard:
+        raise Refused("it names %s, which cannot go without touching picture or sound" % ", ".join(dict.fromkeys(hard)))
+    ext = os.path.splitext(path)[1].lower()
+    matroska = ext in (".webm", ".mkv")
+    in_place = not matroska and held.found and all(isinstance(fix, tuple) for _, fix in held.found) and not video_notes(path)
+    # a blank in place leaves the SEI units of H.264, where any program can write, so that goes by the stream copy
+    h264 = any(s.get("codec_name") == "h264" for s in video_probe(path).get("streams", []))
+    if in_place and (held.several or not (h264 or index_last(path))):
+        shutil.copyfile(path, tmp)
+        blank_in_place(tmp, held.found)
+        if not video_check(tmp):
+            return
+    if held.several:
+        raise Refused("a track has two different sample entries and a stream copy keeps one; produce it again")
+    if held.covers and ext == ".mov":
+        raise Refused("a stream copy would drop the cover picture of a .mov; take the picture out first")
+    covers = tempfile.mkdtemp(prefix="meta-scrub-")
+    try:
+        stream_copy(path, tmp, held, matroska, covers)
+    finally:
+        shutil.rmtree(covers, ignore_errors=True)
+    # what ffmpeg writes of its own in any copy: its vendor, FFMP, on the tracks of a .mov
+    blank_in_place(tmp, container(tmp).found)
+
+
+def stream_copy(path, tmp, held, matroska, folder):
+    """An ffmpeg copy of every packet without the tags, the chapter and metadata tracks, and with its covers cleared."""
     probe = video_probe(path)
     # +faststart puts the index of an MP4 or MOV in front: ffmpeg writes it last unless told, and a player then
     # waits for the whole file. The WebM and MKV muxer has no such flag and ffmpeg passes over it
-    command = [tool("ffmpeg"), "-v", "error", "-y", "-i", path, "-map", "0", "-map_metadata", "-1",
-               "-map_chapters", "-1", "-c", "copy", "-fflags", "+bitexact", "-flags:v", "+bitexact",
-               "-flags:a", "+bitexact", "-movflags", "+faststart"]
-    for stream in probe.get("streams", []):
-        index = stream.get("index")
+    command = [tool("ffmpeg"), "-v", "error", "-y", "-i", path]
+    pictures = []
+    for kind_, picture in held.covers:
+        pictures.append(os.path.join(folder, "cover%d%s" % (len(pictures), kind_)))
+        with open(pictures[-1], "wb") as f:
+            f.write(COVER_KINDS[kind_][1](picture))
+        if not matroska:
+            command += ["-f", "jpeg_pipe" if kind_ == ".jpg" else "png_pipe", "-i", pictures[-1]]
+    streams = [s for s in probe.get("streams", []) if int(s.get("id", "0"), 16) not in held.drop
+               and not (pictures and (s.get("disposition") or {}).get("attached_pic"))]
+    for stream in streams:
+        command += ["-map", "0:%d" % stream["index"]]
+    if not matroska:
+        for k in range(len(pictures)):
+            command += ["-map", "%d:0" % (k + 1), "-disposition:%d" % (len(streams) + k), "attached_pic"]
+    command += ["-map_metadata", "-1", "-map_chapters", "-1", "-c", "copy", "-fflags", "+bitexact", "-flags:v", "+bitexact",
+                "-flags:a", "+bitexact", "-movflags", "+faststart"]
+    if any(fix and fix[0] == "space" for _, fix in held.found):
+        command += ["-write_crc32", "0"]  # words in the sound settings are blanked after the copy, under any checksum
+    for index, stream in enumerate(streams):
         language = (stream.get("tags") or {}).get("language", "")
         if LANGUAGE.fullmatch(language):  # it names no one, and a player picks the track by it
             command += ["-metadata:s:%d" % index, "language=" + language]
@@ -2338,9 +3540,14 @@ def video_scrub(path, tmp):
             # NAL type 6 is SEI on H.264 only; x264 writes its name and settings there
             command += ["-bsf:%d" % index, "filter_units=remove_types=6"]
         command += ["-metadata:s:%d" % index, "handler_name=", "-metadata:s:%d" % index, "encoder="]
-        if any(k.lower() == "alpha_mode" and v == "1" for k, v in (stream.get("tags") or {}).items()) and os.path.splitext(path)[1].lower() in (".webm", ".mkv"):
+        if any(k.lower() == "alpha_mode" and v == "1" for k, v in (stream.get("tags") or {}).items()) and matroska:
             # -map_metadata -1 drops the alpha flag, and a browser then plays the alpha track as opaque black
             command += ["-metadata:s:%d" % index, "alpha_mode=1"]
+    if matroska:
+        for k, picture in enumerate(pictures):
+            jpeg = picture.endswith(".jpg")
+            command += ["-attach", picture, "-metadata:s:t:%d" % k, "mimetype=image/" + ("jpeg" if jpeg else "png"),
+                        "-metadata:s:t:%d" % k, "filename=cover" + (".jpg" if jpeg else ".png")]
     command.append(tmp)
     done = subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace")
     if done.returncode != 0:
