@@ -149,8 +149,9 @@ WAIT_TOKENS = ('sleep', 'until', 'while', 'wait', 'cca-run')
 # R1: never killed in class A or B (word-bounded on the command after the prefix, any case); class C exclusions
 # (substring, any case, on every process of the tree). It is checked before the tokens above, so a word-bounded
 # lockrun or gate-detach exempts the shell and the 390 limit reaches only their other forms (mylockrun.sh).
+# espera.py and espera.exe are a wait program that ends by itself at the hour it was given, so its long waits are safe.
 # The config's "exempt" list adds to these (Rules, load_rules).
-EXEMPT_TOKENS = ('gradle', 'gradlew', 'java', 'lockrun', 'gate-detach')
+EXEMPT_TOKENS = ('gradle', 'gradlew', 'java', 'lockrun', 'gate-detach', 'espera.py', 'espera.exe')
 C_NAMES = ('bash.exe', 'node.exe', 'python.exe', 'timeout.exe')
 C_EXCLUDE_NAMES = ('pythonw.exe',)
 CONFIG_KEYS = ('exempt', 'repo_roots')

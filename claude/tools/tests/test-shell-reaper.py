@@ -308,7 +308,7 @@ class ShellReaperTest(unittest.TestCase):
 
     def test_class_c_exclusions(self):
         self.write_config(ROOTS)
-        tokens = ('gradle', 'gradlew', 'java', 'lockrun', 'gate-detach')
+        tokens = ('gradle', 'gradlew', 'java', 'lockrun', 'gate-detach', 'espera.py', 'espera.exe')
         self.assertEqual(sr.EXEMPT_TOKENS, tokens)
         for token in tokens:
             with self.subTest(top_token=token):
@@ -513,8 +513,8 @@ class ShellReaperTest(unittest.TestCase):
                           f'{TS} B WATCH pid=1506 age=391 parent=gone:778 created={ago(391)} cmd={command}'])
 
     def test_r1_each_exempt_token_word_bounded_in_any_case_keeps_a_and_b_shells(self):
-        tokens = ('gradle', 'gradlew', 'java', 'lockrun', 'gate-detach')
-        for token in tokens + ('GRADLEW', 'Java', 'GATE-DETACH'):
+        tokens = ('gradle', 'gradlew', 'java', 'lockrun', 'gate-detach', 'espera.py', 'espera.exe')
+        for token in tokens + ('GRADLEW', 'Java', 'GATE-DETACH', 'Espera.EXE'):
             with self.subTest(token=token):
                 command = f'cd D:/work/x && {token} --go'
                 f = self.go([shell(1511, 46, command), shell(1512, 389, command), shell(1513, 46, command, ppid=777),
@@ -524,7 +524,8 @@ class ShellReaperTest(unittest.TestCase):
 
     def test_r1_token_inside_a_longer_word_does_not_exempt(self):
         for command in ('node D:/work/x/javascript-lint.mjs', 'cat D:/work/x/my_gradlew.bak', 'ls gradle2',
-                        'type D:/work/x/Java_backup', 'cat D:/work/x/gradlew2.log'):
+                        'type D:/work/x/Java_backup', 'cat D:/work/x/gradlew2.log', 'cat D:/work/x/myespera.py',
+                        'cat D:/work/x/espera.pyc'):
             with self.subTest(command=command):
                 f = self.go([shell(1521, 46, command)])
                 self.assertEqual(f.killed, [1521])
@@ -942,7 +943,8 @@ class ShellReaperTest(unittest.TestCase):
         self.assertEqual(sorted(data), ['_help', 'exempt', 'repo_roots'])
         rules = sr.load_rules(EXAMPLE)
         self.assertEqual((rules.exempt, rules.roots),
-                         (('gradle', 'gradlew', 'java', 'lockrun', 'gate-detach', 'queue-runner.py', 'render-server'),
+                         (('gradle', 'gradlew', 'java', 'lockrun', 'gate-detach', 'espera.py', 'espera.exe', 'queue-runner.py',
+                           'render-server'),
                           ('D:/work', 'D:\\src')))
         # copied into the kit home with a BOM, as Windows PowerShell 5.1 writes UTF-8: the run reads it as it is
         with open(self.config, 'w', encoding='utf-8-sig') as fh:
@@ -953,7 +955,7 @@ class ShellReaperTest(unittest.TestCase):
         self.assertEqual([x.split(' ')[2:5] for x in self.log_lines()], [['C', 'WOULD-KILL', 'pid=1821']])
         self.write_config({'exempt': ['java', 'queue-runner.py', 'java']})  # a kit token named again is kept once
         self.assertEqual(sr.load_rules(self.config).exempt,
-                         ('gradle', 'gradlew', 'java', 'lockrun', 'gate-detach', 'queue-runner.py'))
+                         ('gradle', 'gradlew', 'java', 'lockrun', 'gate-detach', 'espera.py', 'espera.exe', 'queue-runner.py'))
 
     def test_class_c_reports_nothing_without_a_repo_root_the_config_names(self):
         table = [sr.Proc(1831, 1, 'node.exe', ago(800), 'node D:/work/x/run.mjs'),
@@ -972,7 +974,7 @@ class ShellReaperTest(unittest.TestCase):
                          [['C', 'WOULD-KILL', 'pid=1831'], ['C', 'WOULD-KILL', 'pid=1832']])
 
     def test_config_exempt_tokens_are_word_bounded_in_any_case_and_substrings_in_class_c(self):
-        self.assertEqual(sr.EXEMPT_TOKENS, ('gradle', 'gradlew', 'java', 'lockrun', 'gate-detach'))
+        self.assertEqual(sr.EXEMPT_TOKENS, ('gradle', 'gradlew', 'java', 'lockrun', 'gate-detach', 'espera.py', 'espera.exe'))
         self.write_config({'exempt': ['queue-runner.py', 'render-server'], 'repo_roots': ['D:/work']})
         for command in ('python D:/work/x/queue-runner.py run', 'QUEUE-RUNNER.PY --once',
                         'D:/work/x/Render-Server -p 9'):
