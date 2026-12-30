@@ -13,7 +13,7 @@ Office document leaves with its core properties cleared. It covers every kind th
         pages, the embedded images and any other object. Needs pypdf. A signed or encrypted PDF is
         refused.
   .png  the tEXt, zTXt, iTXt, tIME, eXIf and caBX (content credentials) chunks. No dependency, no
-        re-encode.
+        re-encode. A PNG cut short is refused.
   .jpg .jpeg  the APP1 (EXIF, XMP), APP2 MPF, APP11 (content credentials), APP13 (IPTC) and COM
         segments, and any image a phone appends after the end of the picture. No dependency, no
         re-encode. A photo whose EXIF orientation is not 1 is refused and left as it is: without the
@@ -337,7 +337,9 @@ def pdf_scrub(path, tmp):
         writer.write(f)
 
 
-def png_chunks(data):
+def png_chunks(data, cut="the PNG is cut short"):
+    """Each chunk as (kind, bytes) through IEND; what follows IEND is not read. A chunk that runs past the end, or
+    no IEND, is refused with the words of cut."""
     if not data.startswith(PNG_SIGNATURE):
         raise Refused("not a PNG file")
     i = len(PNG_SIGNATURE)
@@ -345,10 +347,13 @@ def png_chunks(data):
         length = int.from_bytes(data[i:i + 4], "big")
         kind = data[i + 4:i + 8]
         end = i + 12 + length
+        if end > len(data):
+            break
         yield kind, data[i:end]
         i = end
         if kind == b"IEND":
-            break
+            return
+    raise Refused(cut)
 
 
 def png_names(data):
@@ -525,9 +530,10 @@ def ico_parts(data):
         if start < 6 + 16 * count or not size or start + size > len(data):
             raise Refused("%s lies outside the file" % what)
         if image.startswith(PNG_SIGNATURE):
-            chunks = list(png_chunks(image))
-            if not chunks or chunks[-1][0] != b"IEND" or len(chunks[-1][1]) != 12:
-                raise Refused("%s is a PNG that ends too early" % what)
+            early = "%s is a PNG that ends too early" % what
+            chunks = list(png_chunks(image, early))
+            if len(chunks[-1][1]) != 12:
+                raise Refused(early)
             length = 8 + sum(len(chunk) for _, chunk in chunks)
             found.update(png_names(image))
         else:
@@ -577,9 +583,10 @@ def icns_parts(data):
         if block in ICNS_DROP:
             found.add("%s block" % said)
         elif block in ICNS_PICTURES and body.startswith(PNG_SIGNATURE):
-            chunks = list(png_chunks(body))
-            if not chunks or chunks[-1][0] != b"IEND" or len(chunks[-1][1]) != 12:
-                raise Refused("the PNG of block %s ends too early" % said)
+            early = "the PNG of block %s ends too early" % said
+            chunks = list(png_chunks(body, early))
+            if len(chunks[-1][1]) != 12:
+                raise Refused(early)
             found.update(png_names(body))
             if body[8 + sum(len(chunk) for _, chunk in chunks):].strip(b"\0"):
                 found.add("data after a picture")
@@ -1229,6 +1236,8 @@ def spz_names(data):
         found = {name for bit, name in GZIP_NAMES.items() if data[3] & bit}
         unpack = zlib.decompressobj(-15)
         unpack.decompress(data[gzip_header_end(data):])
+        if not unpack.eof or len(unpack.unused_data) < 8:  # the checksum and the size that end a gzip member
+            raise Refused("the SPZ is cut short")
         if unpack.unused_data[8:].strip(b"\x00"):
             found.add("data after the first gzip member")  # left as it is, so a clear refuses the file
         return sorted(found)

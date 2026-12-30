@@ -401,6 +401,70 @@ class Images(Base):
         self.assertEqual(before, read(p))
         self.assertEqual([], [n for n in os.listdir(self.tmp) if "scrub-tmp" in n])
 
+    def test_a_png_cut_short_is_refused_and_left_as_it_is(self):
+        for text in (None, b"Some Editor 3.1"):
+            whole = tiny_png(text)
+            idat, iend = whole.index(b"IDAT") - 4, len(whole) - 12
+            cuts = {"signature": 8, "header": 8 + 5, "before-idat": idat, "idat": idat + 8 + 3, "idat-crc": iend - 1,
+                    "before-iend": iend, "iend-length": iend + 3, "iend-kind": iend + 8, "iend-crc": iend + 11}
+            files = {name: whole[:at] for name, at in cuts.items()}
+            files["zeros"] = whole[:idat + 8 + 3] + bytes(len(whole) - idat - 11)  # the size of the whole, not its end
+            for name, data in files.items():
+                p = self.path("%s-%s.png" % (name, "text" if text else "plain"))
+                with open(p, "wb") as f:
+                    f.write(data)
+                with self.subTest(p):
+                    done = run("--check", p)
+                    self.assertEqual((2, [p + ": not read, the PNG is cut short"]),
+                                     (done.returncode, done.stdout.splitlines()))
+                    done = run(p)
+                    self.assertEqual((2, "", "meta-scrub: %s: the PNG is cut short\n" % p),
+                                     (done.returncode, done.stdout, done.stderr))
+                    self.assertEqual(data, read(p))
+        self.assertEqual([], [n for n in os.listdir(self.tmp) if "scrub-tmp" in n])
+
+    def test_bytes_after_the_end_of_a_png_are_not_named_and_go_with_a_clear(self):
+        after = b"\x00\x00\x00\x40tail with no whole chunk"
+        plain, named = self.path("plain.png"), self.path("named.png")
+        for p, data in ((plain, tiny_png()), (named, tiny_png(b"Some Editor 3.1"))):
+            with open(p, "wb") as f:
+                f.write(data + after)
+        done = run("--check", plain)
+        self.assertEqual((0, "", ""), (done.returncode, done.stdout, done.stderr))
+        self.assertEqual(0, run(plain).returncode)
+        self.assertEqual(tiny_png() + after, read(plain))
+        done = run("--check", named)
+        self.assertEqual((1, [named + ": names tEXt"]), (done.returncode, done.stdout.splitlines()))
+        self.assertEqual(0, run(named).returncode)
+        self.assertEqual(tiny_png(), read(named))
+
+    def test_a_gzip_spz_cut_short_is_refused_and_left_as_it_is(self):
+        whole = gzip.compress(bytes(range(256)) * 4, mtime=0)
+        for name, data in (("half", whole[:len(whole) // 2]), ("trailer", whole[:-8]), ("byte", whole[:-1])):
+            p = self.path(name + ".spz")
+            with open(p, "wb") as f:
+                f.write(data)
+            with self.subTest(name):
+                done = run("--check", p)
+                self.assertEqual((2, [p + ": not read, the SPZ is cut short"]),
+                                 (done.returncode, done.stdout.splitlines()))
+                self.assertEqual(2, run(p).returncode)
+                self.assertEqual(data, read(p))
+        p = self.path("whole.spz")
+        with open(p, "wb") as f:
+            f.write(whole)
+        self.assertEqual(0, run("--check", p).returncode)
+
+    def test_a_glb_whose_png_is_cut_short_is_refused(self):
+        p = self.path("cut.glb")
+        doc = {"asset": {"version": "2.0"}, "images": [{"bufferView": 0, "mimeType": "image/png"}]}
+        write_glb(p, doc, [tiny_png(b"Some Editor 3.1")[:-12]])
+        before = read(p)
+        done = run("--check", p)
+        self.assertEqual((2, [p + ": not read, the PNG is cut short"]), (done.returncode, done.stdout.splitlines()))
+        self.assertEqual(2, run(p).returncode)
+        self.assertEqual(before, read(p))
+
     def test_content_credentials_go_from_a_png_and_a_jpeg(self):
         from PIL import Image
         manifest = (b"\x00\x00\x00\x40jumb\x00\x00\x00\x20jumdc2pa\x00\x11\x00\x10\x80\x00\x00\xaa\x00\x38\x9b\x71"
