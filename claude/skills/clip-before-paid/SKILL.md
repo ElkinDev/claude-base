@@ -23,19 +23,22 @@ the finished text and let its exit code decide; this list covers what a program 
    purpose by a brim, by hair or from behind.
 5. **A known face goes with its reference.** When the face of the lead, or of another person the viewers know, is
    seen in the start picture, that person's face picture goes with the clip and the text says which face goes to
-   whom, bound the way the model asks for: on Dreamina its mark, "{{res:<tag of the picture>}} is only for the face
-   of the man in the hat"; elsewhere "image 3 is only for ...", by the order of the pictures. When a mode takes no face picture, change to the
-   reference mode with the start picture first among the references: the face wins. Either way the face of the take is held
-   beside the approved picture before anybody accepts it.
+   whom, bound the way the model asks for: on Dreamina its mark, "{{res:<tag>}} is only for the face of the man in the
+   hat", where the tag is the one the job file gives that picture in its list of references (the maker's rule, not yet
+   proved by a paid take of ours); elsewhere "image 3 is only for ...", by the order of the pictures. When a mode takes
+   no face picture, change to the reference mode: the start picture goes first among the references and the text names
+   it as the first frame. An exact last frame may be lost that way; the right face is worth more than an exact last
+   frame. Either way the face of the take is held beside the approved picture before anybody accepts it.
 6. **Likeness is measured** against the approved picture, that file and no other, and then looked at. A number
    alone or an eye alone has passed the wrong person: two takes of one character scored the same, 0.52 and 0.51,
    and the person who knows the character accepted one and refused the other. The number rules a take out, it
    never lets one in; that person's eye does.
-7. **Water, wind and light run the same way** from scene to scene. Settle it once for the place, in screen terms
-   (from where in the picture to where, as the camera sees it, with a landmark at each end), then read every picture against it. Best first
+7. **Water, wind and light run the same way** from scene to scene. Settle the course once for the place, then say it
+   again for each view in screen terms (from where in the picture to where, as the camera sees it, with a landmark at
+   each end): seen from the other bank, the same river crosses the picture the other way. Read every picture against it. Best first
    reference: a real frame of the film in that very view. A small stream far back in a still gives no direction.
 8. **Everybody who enters later has a reference too, every recurring prop its colour in the text.** A crop from the
-   film beat a face sheet that smiled. Notebooks came back tied with brown twine where the film has a red ribbon.
+   film beat a face sheet that smiled. A prop with no colour in the text came back in another one.
 
 ## The text
 
@@ -61,9 +64,11 @@ the finished text and let its exit code decide; this list covers what a program 
     what stays is said once.
     «Short» has no measured word count: do not cut for length alone; cut what is said twice and every number the clip can do without.
 16. **Nothing hangs on the last second or on the first instant.** The model keeps the view of the first picture, not its
-    instant, and begins the next act near the end. Plan about the first nine tenths. A clock number moves by up to 1 s.
-17. **The frame after the take is read** before the text is closed: facing, wet or dry, what the hands hold.
-18. **No act, prop or cause that is not in the approved scene.** One cause an act; clothes and both shoes stay on.
+    instant, and begins the next act near the end. Plan about the first nine tenths. An act told for a given second may land up to 1 s early or late.
+17. **The picture that opens the next shot is read** before this text is closed: which way each person faces, wet or
+    dry, what the hands hold. This take has to end in that state.
+18. **No act, prop or cause that is not in the approved scene.** One cause an act. Clothes and both shoes stay on, unless the
+    scene says otherwise.
 
 ## The order of work
 
