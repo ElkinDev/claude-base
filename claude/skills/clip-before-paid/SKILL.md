@@ -23,15 +23,16 @@ the finished text and let its exit code decide; this list covers what a program 
    purpose by a brim, by hair or from behind.
 5. **A known face goes with its reference.** When the face of the lead, or of another person the viewers know, is
    seen in the start picture, that person's face picture goes with the clip and the text says which face goes to
-   whom: "image 3 is only for the face of the man in the hat". When a mode takes no face picture, change to the
-   reference mode with the start picture among the references: the face wins. Either way the face of the take is held
+   whom, bound the way the model asks for: on Dreamina its mark, "{{res:<tag of the picture>}} is only for the face
+   of the man in the hat"; elsewhere "image 3 is only for ...", by the order of the pictures. When a mode takes no face picture, change to the
+   reference mode with the start picture first among the references: the face wins. Either way the face of the take is held
    beside the approved picture before anybody accepts it.
 6. **Likeness is measured** against the approved picture, that file and no other, and then looked at. A number
    alone or an eye alone has passed the wrong person: two takes of one character scored the same, 0.52 and 0.51,
    and the person who knows the character accepted one and refused the other. The number rules a take out, it
    never lets one in; that person's eye does.
 7. **Water, wind and light run the same way** from scene to scene. Settle it once for the place, in screen terms
-   (where it comes from, where it leaves, which bank on which side), then read every picture against it. Best first
+   (from where in the picture to where, as the camera sees it, with a landmark at each end), then read every picture against it. Best first
    reference: a real frame of the film in that very view. A small stream far back in a still gives no direction.
 8. **Everybody who enters later has a reference too, every recurring prop its colour in the text.** A crop from the
    film beat a face sheet that smiled. Notebooks came back tied with brown twine where the film has a red ribbon.
@@ -39,9 +40,10 @@ the finished text and let its exit code decide; this list covers what a program 
 ## The text
 
 9. **Everything that flows has a way, far and near**, as one sentence of the wanted state. Paid, and right at the
-   first try: "The river: in every frame all of it runs from the far back toward the camera, far water as fast as
-   near." What moves on it goes the same way in words. Left and right only as a person's own; a place is named by
-   what only it has. Expected, not yet seen in a paid take: the same holds for a road under a moving
+   first try, for a camera that looks up the river: "The river: in every frame all of it runs from the far back toward
+   the camera, far water as fast as near." A river that crosses the picture runs "from the left edge of the picture, at the
+   <landmark>, to the right edge of the picture, at the <landmark>", not yet proved by a paid take. What moves on it goes the same way in words.
+   Left and right only as a person's own or as an edge of the picture; a place is named by what only it has. Expected, not yet seen in a paid take: the same holds for a road under a moving
    camera, a crowd, a sky.
 10. **No "breathes out", "sighs" or "deep breath"** for a face in view, not even beside "lips closed". Write: the
    lips pressed together and still, only the shoulders rise and sink by 1 cm.
@@ -70,5 +72,5 @@ the finished text and let its exit code decide; this list covers what a program 
 20. Somebody who did not write the text reads picture and text together and says where they do not agree.
 21. A new fault gets its line here, its row in the project's record of lessons and, when a program can see it,
     its rule in the checker, all on the same day.
-22. The owner names the model and the resolution. Both are read back from the saved job, with the order of the pictures
+22. The owner decides the model and the resolution; you may propose them. Both are read back from the saved job, with the order of the pictures
     and the whole text, before the price is told. A text that changed is read again.
